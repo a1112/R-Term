@@ -1215,6 +1215,81 @@
     }
 
     #[test]
+    fn window_cycle_shortcut_requests_relative_activation() {
+        let mut app = NativeWindowApp::new(None);
+        app.modifiers = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        };
+        app.handle_keyboard_input_event(
+            &Key::Character("`".into()),
+            PhysicalKey::Code(WinitKeyCode::Backquote),
+            Some("`"),
+            ElementState::Pressed,
+            KittyKeyEventKind::Press,
+        )
+        .unwrap();
+        assert_eq!(
+            app.take_activate_window_request_for_test(),
+            Some(WindowActivateWindowRequest::Relative { offset: 1, wrap: true })
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            app.modifiers = ModifiersState::SUPER | ModifiersState::SHIFT;
+            app.handle_keyboard_input_event(
+                &Key::Character("~".into()),
+                PhysicalKey::Code(WinitKeyCode::Backquote),
+                Some("~"),
+                ElementState::Pressed,
+                KittyKeyEventKind::Press,
+            )
+            .unwrap();
+            assert_eq!(
+                app.take_activate_window_request_for_test(),
+                Some(WindowActivateWindowRequest::Relative { offset: -1, wrap: true })
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_full_screen_shortcut_toggles_window_state() {
+        let mut app = NativeWindowApp::new(None);
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SUPER;
+        app.handle_keyboard_input_event(
+            &Key::Character("\u{6}".into()),
+            PhysicalKey::Code(WinitKeyCode::KeyF),
+            Some("\u{6}"),
+            ElementState::Pressed,
+            KittyKeyEventKind::Press,
+        )
+        .unwrap();
+        assert!(app.full_screen_for_test());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_close_window_shortcut_uses_window_close_policy() {
+        let mut app = NativeWindowApp::new(None);
+        app.set_config_overrides(native_config_snapshot! {
+            window_close_confirmation: Some(NativeWindowCloseConfirmation::NeverPrompt),
+            ..NativeConfigSnapshot::default()
+        });
+        app.modifiers = ModifiersState::SUPER | ModifiersState::SHIFT;
+        app.handle_keyboard_input_event(
+            &Key::Character("W".into()),
+            PhysicalKey::Code(WinitKeyCode::KeyW),
+            Some("W"),
+            ElementState::Pressed,
+            KittyKeyEventKind::Press,
+        )
+        .unwrap();
+        assert!(app.window_close_requested_for_test());
+    }
+
+    #[test]
     fn window_app_toggle_full_screen_shortcut_dispatches_resize_event() {
         let resizes = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&resizes);

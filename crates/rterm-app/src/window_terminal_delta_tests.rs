@@ -85,12 +85,18 @@ fn app_consumers_use_borrowed_feed_contract() {
     let active_finish = window
         .split("fn finish_active_pane_output")
         .nth(1)
-        .and_then(|tail| tail.split("fn retire_active_terminal_identity_state").next())
+        .and_then(|tail| {
+            tail.split("fn retire_active_terminal_identity_state")
+                .next()
+        })
         .expect("active EOF adapter source");
     let inactive_finish = window
         .split("fn finish_inactive_pane_output")
         .nth(1)
-        .and_then(|tail| tail.split("fn record_unknown_escape_sequence_warning").next())
+        .and_then(|tail| {
+            tail.split("fn record_unknown_escape_sequence_warning")
+                .next()
+        })
         .expect("inactive EOF adapter source");
     for source in [active_finish, inactive_finish] {
         assert!(source.contains("inner.finish_into"));
@@ -251,8 +257,7 @@ fn inactive_pane_exit_finishes_synchronized_terminal_damage_once() {
         tab: rterm_core::TabId::new(1),
     })
     .unwrap();
-    app.handle_pane_pty_output(pane, b"\x1b[?2026hxyz")
-        .unwrap();
+    app.handle_pane_pty_output(pane, b"\x1b[?2026hxyz").unwrap();
     assert!(!snapshot_contains_text(
         &app.pane_runtimes.get(&pane).unwrap().snapshot,
         "xyz"
@@ -265,9 +270,18 @@ fn inactive_pane_exit_finishes_synchronized_terminal_damage_once() {
         "xyz"
     ));
     assert_eq!(app.pane_has_unseen_output(pane), Some(true));
-    let cells = app.pane_runtimes.get(&pane).unwrap().snapshot.cells().to_vec();
+    let cells = app
+        .pane_runtimes
+        .get(&pane)
+        .unwrap()
+        .snapshot
+        .cells()
+        .to_vec();
     app.finish_pane_runtime_after_exit(pane, 0);
-    assert_eq!(app.pane_runtimes.get(&pane).unwrap().snapshot.cells(), cells);
+    assert_eq!(
+        app.pane_runtimes.get(&pane).unwrap().snapshot.cells(),
+        cells
+    );
     assert_eq!(app.pane_has_unseen_output(pane), Some(true));
 }
 
@@ -287,13 +301,14 @@ fn inactive_read_error_atomically_removes_runtime_and_shell_pane() {
     assert!(!app.handle_pane_runtime_read_error(pane, "broken reader"));
 
     assert!(!app.pane_runtimes.contains_key(&pane));
-    assert!(!app
-        .app_shell
-        .active_workspace()
-        .tabs()
-        .iter()
-        .flat_map(rterm_core::app_shell::Tab::panes)
-        .any(|shell_pane| shell_pane.id() == pane));
+    assert!(
+        !app.app_shell
+            .active_workspace()
+            .tabs()
+            .iter()
+            .flat_map(rterm_core::app_shell::Tab::panes)
+            .any(|shell_pane| shell_pane.id() == pane)
+    );
 }
 
 #[test]
@@ -312,13 +327,14 @@ fn inactive_write_error_atomically_removes_runtime_and_shell_pane() {
     assert!(!app.handle_pane_runtime_write_error(pane, "broken writer"));
 
     assert!(!app.pane_runtimes.contains_key(&pane));
-    assert!(!app
-        .app_shell
-        .active_workspace()
-        .tabs()
-        .iter()
-        .flat_map(rterm_core::app_shell::Tab::panes)
-        .any(|shell_pane| shell_pane.id() == pane));
+    assert!(
+        !app.app_shell
+            .active_workspace()
+            .tabs()
+            .iter()
+            .flat_map(rterm_core::app_shell::Tab::panes)
+            .any(|shell_pane| shell_pane.id() == pane)
+    );
 }
 
 #[test]
@@ -326,8 +342,7 @@ fn manager_exited_event_publishes_final_damage_before_hold_and_is_idempotent() {
     let mut app = NativeWindowApp::new(None);
     app.exit_behavior = NativeExitBehavior::Hold;
     app.exit_behavior_messaging = NativeExitBehaviorMessaging::None;
-    app.handle_pty_output(b"\x1b[?2026hmanager-tail")
-        .unwrap();
+    app.handle_pty_output(b"\x1b[?2026hmanager-tail").unwrap();
     let window_id = app.app_window_id;
     let pane_id = app.app_shell.active_pane_id();
     let generation = app.active_runtime_generation;
@@ -408,7 +423,7 @@ fn window_app_ctrl_click_opens_hyperlink_cell() {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&opened);
     let mut app = NativeWindowApp::new(None);
-        app.window_focused = true;
+    app.window_focused = true;
     app.hyperlink_opener = Box::new(move |url: &str| {
         recorded.lock().unwrap().push(url.to_owned());
         true
@@ -440,7 +455,7 @@ fn window_app_ctrl_click_opens_default_hyperlink_rule_url() {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded_open = Arc::clone(&opened);
     let mut app = NativeWindowApp::new(None);
-        app.window_focused = true;
+    app.window_focused = true;
     app.open_uri_handler = Box::new(move |event| {
         recorded_uri.lock().unwrap().push(event.clone());
         true
@@ -559,7 +574,11 @@ fn window_app_hyperlink_rule_cache_reuses_and_invalidates_on_config_change() {
         .filter_map(|cell| cell.hyperlink.as_deref())
         .collect::<Vec<_>>();
     assert_eq!(first_links.len(), 3);
-    assert!(first_links.iter().all(|link| *link == "https://tickets.example/123"));
+    assert!(
+        first_links
+            .iter()
+            .all(|link| *link == "https://tickets.example/123")
+    );
 
     app.set_config_overrides(native_config_snapshot! {
         hyperlink_rules: Some(vec![NativeHyperlinkRule {
@@ -578,7 +597,11 @@ fn window_app_hyperlink_rule_cache_reuses_and_invalidates_on_config_change() {
         .filter_map(|cell| cell.hyperlink.as_deref())
         .collect::<Vec<_>>();
     assert_eq!(changed_links.len(), 3);
-    assert!(changed_links.iter().all(|link| *link == "https://users.example/456"));
+    assert!(
+        changed_links
+            .iter()
+            .all(|link| *link == "https://users.example/456")
+    );
 }
 
 #[test]
@@ -599,12 +622,7 @@ fn window_app_hyperlink_rule_cache_preserves_invalid_pattern_skip() {
     let cache = app.compiled_hyperlink_rules();
     assert_eq!(cache.rules.len(), 1);
     assert!(cache.rules[0].regex.is_none());
-    assert!(
-        snapshot
-            .cells()
-            .iter()
-            .all(|cell| cell.hyperlink.is_none())
-    );
+    assert!(snapshot.cells().iter().all(|cell| cell.hyperlink.is_none()));
 }
 
 #[test]
@@ -614,7 +632,7 @@ fn window_app_open_uri_hook_can_prevent_default_hyperlink_open() {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded_open = Arc::clone(&opened);
     let mut app = NativeWindowApp::new(None);
-        app.window_focused = true;
+    app.window_focused = true;
     app.open_uri_handler = Box::new(move |event| {
         recorded_uri.lock().unwrap().push(event.clone());
         false

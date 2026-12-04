@@ -356,7 +356,9 @@ fn ssh_gui_startup_runner_validates_marker_fields_and_metrics_consistency() {
 fn ssh_gui_release_startup_gate_uses_a_benchmark_only_100_percent_dpi_override() {
     let runner = read_repo_file("scripts/ci/run-ssh-gui-startup.ps1");
     let window_hooks = read_repo_file("crates/rterm-app/src/window_parts/part15.rs");
-    let window_startup = read_repo_file("crates/rterm-app/src/window_parts/part08.rs");
+    let window_startup =
+        read_repo_file("crates/rterm-app/src/window_parts/native_window_geometry.rs");
+    let window_events = read_repo_file("crates/rterm-app/src/window_parts/native_window_events.rs");
 
     assert!(runner.contains("$env:RTERM_BENCHMARK_WINDOW_SCALE_FACTOR = \"1\""));
     assert!(runner.contains("$previousBenchmarkScale"));
@@ -369,7 +371,7 @@ fn ssh_gui_release_startup_gate_uses_a_benchmark_only_100_percent_dpi_override()
         "window creation must apply the benchmark-only scale override"
     );
     assert!(
-        window_hooks
+        window_events
             .split("WindowEvent::ScaleFactorChanged")
             .nth(1)
             .is_some_and(|handler| handler.contains("startup_window_scale_factor(")),

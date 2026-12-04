@@ -18,6 +18,23 @@ const RTERM_APP_EXECUTABLE: &str = env!("CARGO_BIN_EXE_rterm");
 static NATIVE_WINDOW_E2E_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
+fn managed_window_dispatch_keeps_loop_exit_with_the_manager() {
+    let source = include_str!("../src/window_parts/part15.rs");
+    let manager_start = source
+        .find("impl ApplicationHandler<WindowUserEvent> for NativeWindowManager")
+        .expect("native window manager event handler");
+    let standalone_start = source[manager_start..]
+        .find("impl ApplicationHandler<WindowUserEvent> for NativeWindowApp")
+        .map(|offset| manager_start + offset)
+        .expect("standalone window event handler");
+    let manager = &source[manager_start..standalone_start];
+
+    assert!(manager.contains("app.handle_native_window_event(event_loop, window_id, event)"));
+    assert!(!manager.contains("app.window_event(event_loop, window_id, event)"));
+    assert!(manager.contains("if self.should_exit_when_idle()"));
+}
+
+#[test]
 fn native_window_e2e_presents_ten_frames_from_a_real_pty() {
     let _native_window = native_window_e2e_guard();
     let executable = packaged_or_cargo_app_executable();

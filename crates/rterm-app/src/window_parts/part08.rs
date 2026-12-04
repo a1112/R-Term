@@ -541,6 +541,10 @@ impl NativeWindowApp {
                 startup: NativeStartupState {
                     mode: NativeStartupMode::Normal,
                     diagnostic_gpu_backend: None,
+                    initial_size_override: None,
+                    geometry_save_deadline: None,
+                    normal_geometry: Cell::new(None),
+                    restored_layout: false,
                 },
                 transport_start_requested: false,
                 #[cfg(feature = "ssh")]
@@ -594,6 +598,16 @@ impl NativeWindowApp {
                 reader_thread: None,
                 writer_thread: None,
                 interaction_state: NativeWindowInteractionState {
+                    #[cfg(target_os = "macos")]
+                    desktop_workspace: None,
+                    #[cfg(target_os = "macos")]
+                    display_refresh: None,
+                    #[cfg(target_os = "macos")]
+                    desktop_workspace_state: RefCell::new(None),
+                    #[cfg(target_os = "macos")]
+                    desktop_workspace_live: Cell::new(None),
+                    #[cfg(all(test, target_os = "macos"))]
+                    desktop_workspace_for_test: false,
                     active_runtime_generation: 0,
                     active_runtime_transport: None,
                 modifiers: ModifiersState::empty(),
@@ -669,6 +683,7 @@ impl NativeWindowApp {
                 lua_command_palette_entries: Vec::new(),
                 lua_emit_event_handlers: BTreeMap::new(),
                 last_redraw_request_at: None,
+                cadence_redraw_queued: false,
                 last_animation_redraw_request_at: None,
                 last_status_update_at: None,
                 #[cfg(test)]
@@ -1058,7 +1073,8 @@ impl NativeWindowApp {
     }
 
     fn app_shell_is_initial_startup_shape(&self) -> bool {
-        self.app_shell.workspaces().len() == 1
+        !self.startup.restored_layout
+            && self.app_shell.workspaces().len() == 1
             && self.app_shell.active_workspace().tabs().len() == 1
             && self.app_shell.active_tab().panes().len() == 1
             && self.app_shell.pending_windows().is_empty()
@@ -1131,6 +1147,8 @@ impl NativeWindowApp {
     }
 
     fn handle_window_close_requested(&mut self) {
+        self.save_native_window_geometry();
+        self.flush_native_window_geometry();
         if self.window_close_confirmation == NativeWindowCloseConfirmation::NeverPrompt {
             self.request_window_close();
             return;
@@ -1161,10 +1179,14 @@ impl NativeWindowApp {
     }
 
     fn request_application_quit(&mut self) {
+        self.save_native_window_geometry();
+        self.flush_native_window_geometry();
         self.application_quit_requested = true;
     }
 
     fn hide_window(&mut self) {
+        self.save_native_window_geometry();
+        self.flush_native_window_geometry();
         self.window_hide_requested = true;
         if let Some(window) = &self.window {
             window.set_minimized(true);
@@ -1181,6 +1203,8 @@ impl NativeWindowApp {
     }
 
     fn hide_application(&mut self) {
+        self.save_native_window_geometry();
+        self.flush_native_window_geometry();
         self.application_hide_requested = true;
     }
 
@@ -1189,6 +1213,9 @@ impl NativeWindowApp {
     }
 
     fn toggle_window_maximized(&mut self) {
+        if !self.window_maximized {
+            self.save_native_window_geometry();
+        }
         self.window_maximized = !self.window_maximized;
         if let Some(window) = &self.window {
             window.set_maximized(self.window_maximized);
@@ -1243,22 +1270,7 @@ impl NativeWindowApp {
     }
 
     fn initial_frame_size(&self) -> PhysicalSize<u32> {
-        let terminal_width = u32::from(self.initial_cols) * self.cell_width();
-        let terminal_height = u32::from(self.initial_rows) * self.cell_height();
-        let padding = window_padding_pixels_for_terminal_size(
-            self.window_padding,
-            terminal_width,
-            terminal_height,
-            self.cell_width(),
-            self.cell_height(),
-            self.window_dpi,
-        );
-        PhysicalSize::new(
-            terminal_width.saturating_add(padding.horizontal()),
-            u32::from(self.initial_rows.saturating_add(TAB_BAR_ROWS).saturating_add(self.workspace_chrome_frame_rows()))
-                .saturating_mul(self.cell_height())
-                .saturating_add(padding.vertical()),
-        )
+        self.frame_size_for_terminal_size(TerminalSize::new(self.initial_cols, self.initial_rows))
     }
 
     fn frame_size_for_terminal_size(&self, terminal_size: TerminalSize) -> PhysicalSize<u32> {
@@ -1272,12 +1284,17 @@ impl NativeWindowApp {
             self.cell_height(),
             self.window_dpi,
         );
-        PhysicalSize::new(
+        let base = PhysicalSize::new(
             terminal_width.saturating_add(padding.horizontal()),
             u32::from(terminal_size.rows.saturating_add(TAB_BAR_ROWS).saturating_add(self.workspace_chrome_frame_rows()))
                 .saturating_mul(self.cell_height())
                 .saturating_add(padding.vertical()),
-        )
+        );
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window && self.has_desktop_workspace() {
+            return self.frame_including_desktop_workspace(base, window.scale_factor(), TAB_BAR_ROWS);
+        }
+        base
     }
 
     fn window_resize_increment_cell_size(&self) -> PhysicalSize<u32> {
@@ -1658,6 +1675,9 @@ impl NativeWindowApp {
     }
 
     fn toggle_full_screen(&mut self) {
+        if !self.full_screen {
+            self.save_native_window_geometry();
+        }
         self.full_screen = !self.full_screen;
         if let Some(window) = &self.window {
             apply_native_fullscreen(
@@ -1670,6 +1690,8 @@ impl NativeWindowApp {
                 ),
             );
         }
+        #[cfg(target_os = "macos")]
+        self.hide_native_titlebar_buttons();
 
         let resize = self.native_window_resize_event(
             self.frame_width,
@@ -2368,12 +2390,33 @@ impl NativeWindowApp {
         true
     }
 
+    #[cfg(test)]
     fn handle_toggle_full_screen_shortcut(&mut self, key: &Key, modifiers: ModifiersState) -> bool {
-        if self.default_assignment_disabled_for_key(key, modifiers) {
+        self.handle_toggle_full_screen_shortcut_with_preference(
+            key,
+            None,
+            modifiers,
+            NativeKeyMapPreference::Mapped,
+        )
+    }
+
+    fn handle_toggle_full_screen_shortcut_with_preference(
+        &mut self,
+        key: &Key,
+        physical_key: Option<PhysicalKey>,
+        modifiers: ModifiersState,
+        key_map_preference: NativeKeyMapPreference,
+    ) -> bool {
+        if self.default_assignment_disabled_for_key_with_preference(
+            key,
+            physical_key,
+            modifiers,
+            key_map_preference,
+        ) {
             return false;
         }
 
-        if !window_toggle_full_screen_shortcut(key, modifiers) {
+        if !window_toggle_full_screen_shortcut_with_physical_key(key, physical_key, modifiers) {
             return false;
         }
 
@@ -7264,127 +7307,6 @@ impl NativeWindowApp {
         app
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "native window creation keeps platform setup and presentation ownership atomic"
-    )]
-    fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Box<dyn Error>> {
-        self.apply_window_scale_factor(startup_window_scale_factor(self.diagnostic_scale_override_enabled(), event_loop.primary_monitor().map_or(1.0, |monitor| monitor.scale_factor())));
-        let initial_size = self.initial_frame_size();
-        #[cfg(target_os = "windows")]
-        let chrome_policy = native_window_chrome_policy(self.window_decorations);
-        let macos_self_drawn_controls = self.macos_self_drawn_window_controls();
-        let mut window_attributes = Window::default_attributes()
-            .with_title(self.window_title.clone())
-            .with_inner_size(initial_size)
-            .with_resizable(self.window_decorations.resize)
-            .with_decorations(if macos_self_drawn_controls {
-                false
-            } else {
-                self.window_decorations.winit_decorations_enabled()
-            });
-        #[cfg(target_os = "windows")]
-        {
-            window_attributes =
-                window_attributes.with_undecorated_shadow(chrome_policy.undecorated_shadow);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let chrome_policy = native_macos_window_chrome_policy(self.window_decorations);
-            if chrome_policy.unified_titlebar && !macos_self_drawn_controls {
-                window_attributes = window_attributes
-                    .with_titlebar_transparent(true)
-                    .with_title_hidden(true)
-                    .with_fullsize_content_view(true)
-                    // The terminal body must remain selectable. Window drag
-                    // starts only from non-interactive tab-bar cells below.
-                    .with_movable_by_window_background(false);
-            }
-            window_attributes = window_attributes.with_has_shadow(chrome_policy.has_shadow);
-        }
-        if let Some(position) = self.initial_window_position.as_ref() {
-            let primary_monitor_position = event_loop
-                .primary_monitor()
-                .map(|monitor| monitor.position());
-            let monitor_positions = match &position.origin {
-                WindowPositionOrigin::Monitor(_) => event_loop
-                    .available_monitors()
-                    .map(|monitor| NativeMonitorPosition {
-                        name: monitor.name(),
-                        position: monitor.position(),
-                    })
-                    .collect::<Vec<_>>(),
-                WindowPositionOrigin::Screen
-                | WindowPositionOrigin::Main
-                | WindowPositionOrigin::Active => Vec::new(),
-            };
-            let Some(resolved_position) = resolve_initial_window_position(
-                position,
-                primary_monitor_position,
-                primary_monitor_position,
-                &monitor_positions,
-            ) else {
-                let WindowPositionOrigin::Monitor(name) = &position.origin else {
-                    unreachable!("only named monitor positions can fail to resolve");
-                };
-                return Err(format!("monitor not found for --position: {name}").into());
-            };
-            window_attributes = window_attributes.with_position(resolved_position);
-        }
-        if let Some(resize_increments) = self.window_resize_increments() {
-            window_attributes = window_attributes.with_resize_increments(resize_increments);
-        }
-        window_attributes =
-            window_attributes_with_class(window_attributes, self.initial_window_class.as_deref());
-
-        let window = Arc::new(event_loop.create_window(window_attributes)?);
-        // winit keeps IME delivery disabled by default.  Without explicitly
-        // enabling it, macOS can show the candidate UI but no Commit/Preedit
-        // events reach the terminal input path.
-        window.set_ime_allowed(self.use_ime);
-        #[cfg(target_os = "windows")]
-        if chrome_policy.rounded_corners {
-            window.set_corner_preference(CornerPreference::Round);
-        }
-        self.apply_window_scale_factor(startup_window_scale_factor(
-            self.diagnostic_scale_override_enabled(),
-            window.scale_factor(),
-        ));
-        self.window = Some(window);
-        let requested_size = self.initial_frame_size();
-        let size = self.window.as_ref().and_then(|window| window.request_inner_size(requested_size)).unwrap_or(requested_size);
-        self.frame_width = size.width;
-        self.frame_height = size.height;
-        if self.renderer_mode == RendererMode::Gpu {
-            self.presentation_owner = PresentationOwner::GpuInitializing;
-            self.metrics.mark_gpu_started();
-            let gpu = self.initialize_gpu(event_loop)?;
-            self.gpu_owners.active = Some(Box::new(gpu));
-            self.presentation_owner = PresentationOwner::GpuActive;
-            self.metrics.mark_gpu_finished();
-        } else {
-            let bootstrap = WindowBootstrapSurface::new(
-                event_loop,
-                self.window
-                    .as_ref()
-                    .expect("window is installed before bootstrap surface")
-                    .clone(),
-                size,
-            )?;
-            self.bootstrap_surface = Some(bootstrap);
-            self.presentation_owner = PresentationOwner::Bootstrap;
-        }
-        self.last_ime_cursor_area.set(None);
-        if let Some(window) = &self.window {
-            window.set_cursor_visible(self.mouse_cursor_visible);
-        }
-        self.refresh_window_frame_from_window();
-        self.update_ime_cursor_area();
-        self.mark_diagnostic_window_created();
-
-        Ok(())
-    }
-
     fn initialize_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<WindowGpu, Box<dyn Error>> {
         let window = self
             .window
@@ -7594,10 +7516,11 @@ impl NativeWindowApp {
     fn apply_effective_window_dpi(&mut self) {
         let terminal_size = self.window_terminal_size_for_layout();
         let window_dpi = self.configured_dpi.unwrap_or(self.detected_window_dpi);
+        let dpi_changed = self.window_dpi != window_dpi;
         self.window_dpi = window_dpi;
         self.renderer.set_window_dpi(window_dpi);
         self.apply_window_resize_increments();
-        if let Some(window) = self.window.as_ref() {
+        if dpi_changed && let Some(window) = self.window.as_ref() {
             let requested_size = self.frame_size_for_terminal_size(terminal_size);
             if window.inner_size() != requested_size {
                 let _ = window.request_inner_size(requested_size);
@@ -7615,6 +7538,18 @@ impl NativeWindowApp {
 
     #[allow(clippy::too_many_lines)]
     fn draw_frame(&mut self, event_loop: &ActiveEventLoop) {
+        self.acknowledge_cadence_redraw();
+        #[cfg(feature = "native-frame-trace")]
+        rterm_runtime::frame_trace::record("draw_start", self.runtime.terminal(), Duration::ZERO);
+        #[cfg(target_os = "macos")]
+        self.acknowledge_display_redraw();
+        if let Some(runtime) = self.runtime.worker_mut()
+            && let Err(error) = runtime.acknowledge_window_redraw()
+        {
+            eprintln!("acknowledging runtime redraw failed: {error}");
+            event_loop.exit();
+            return;
+        }
         self.refresh_renderer_animation_clock();
         self.update_ime_cursor_area();
         self.sync_cursor_opacity_for_overlay();
@@ -7673,6 +7608,8 @@ impl NativeWindowApp {
                 .prepare_gpu_frame(&snapshot, geometry, scrollbar, damage_row_offset);
         let gpu_dpi_scale = self.gpu_dpi_scale();
 
+        #[cfg(feature = "native-frame-trace")]
+        rterm_runtime::frame_trace::record("gpu_begin", self.runtime.terminal(), Duration::ZERO);
         let outcome = if let (Some(gpu), Some(window)) = (self.gpu_owners.active.as_mut(), self.window.as_ref()) {
             gpu.present(
                 window,
@@ -7691,6 +7628,12 @@ impl NativeWindowApp {
             .as_ref()
             .copied()
             .unwrap_or(GpuFrameStatus::Skipped);
+        #[cfg(feature = "native-frame-trace")]
+        rterm_runtime::frame_trace::record(
+            if matches!(frame_status, GpuFrameStatus::Skipped) { "gpu_skipped" } else { "gpu_submitted" },
+            self.runtime.terminal(),
+            started.elapsed(),
+        );
         let host_state = &mut self.interaction_state.host_state;
         let presented = match finalize_native_gpu_frame(
             outcome,
@@ -8019,13 +7962,24 @@ impl NativeWindowApp {
     }
 
     fn should_request_redraw_at(&mut self, now: Instant) -> bool {
-        if self.last_redraw_request_at.is_some_and(|last| {
-            now.saturating_duration_since(last) < self.redraw_request_interval()
-        }) {
-            return false;
-        }
-
-        self.last_redraw_request_at = Some(now);
+        let interval = self.redraw_request_interval();
+        let scheduled = match self.last_redraw_request_at {
+            Some(last) => {
+                let deadline = last + interval;
+                if now < deadline {
+                    return false;
+                }
+                // Preserve the cadence through ordinary run loop timer jitter.
+                // Rebase after a missed slot so dormant windows never catch up in a burst.
+                if now.saturating_duration_since(deadline) <= interval / 4 {
+                    deadline
+                } else {
+                    now
+                }
+            }
+            None => now,
+        };
+        self.last_redraw_request_at = Some(scheduled);
         true
     }
 
@@ -8048,22 +8002,49 @@ impl NativeWindowApp {
         true
     }
 
-    fn request_redraw_if_due(&mut self, now: Instant) {
+    pub(super) fn request_redraw_if_due(&mut self, now: Instant) -> Option<Instant> {
+        if self.cadence_redraw_queued {
+            // The queued redraw will use the newest snapshot. Preserve a
+            // transient request that has no terminal damage of its own.
+            if !self.frame_needs_full_repaint && self.pending_frame_damage.is_empty() {
+                self.frame_needs_full_repaint = true;
+            }
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if self.arm_display_refresh() { return None; }
         if !self.should_request_redraw_at(now) {
+            // Some callers request a frame for a transient state change rather
+            // than terminal damage. Retain that request until the rate limit
+            // expires, without promoting existing partial damage to a full frame.
+            if !self.frame_needs_full_repaint && self.pending_frame_damage.is_empty() {
+                self.frame_needs_full_repaint = true;
+            }
+            return self
+                .last_redraw_request_at
+                .map(|last| last + self.redraw_request_interval());
+        }
+        if let Some(window) = &self.window {
+            self.interaction_state.host_state.cadence_redraw_queued = true;
+            #[cfg(feature = "native-frame-trace")]
+            rterm_runtime::frame_trace::record("redraw_requested", self.runtime.terminal(), Duration::ZERO);
+            window.request_redraw();
+        }
+        None
+    }
+
+    fn request_animation_redraw_if_due(&mut self, now: Instant) {
+        if self.cadence_redraw_queued || !self.should_request_animation_redraw_at(now) {
             return;
         }
         if let Some(window) = &self.window {
+            self.interaction_state.host_state.cadence_redraw_queued = true;
             window.request_redraw();
         }
     }
 
-    fn request_animation_redraw_if_due(&mut self, now: Instant) {
-        if !self.should_request_animation_redraw_at(now) {
-            return;
-        }
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+    fn acknowledge_cadence_redraw(&mut self) {
+        self.cadence_redraw_queued = false;
     }
 
     fn has_active_animation_at(&self, now: Instant) -> bool {

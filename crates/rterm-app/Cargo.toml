@@ -35,6 +35,7 @@ image-legacy = ["rterm-render-cpu/image-legacy", "rterm-render-wgpu/image-legacy
 transfer-tools = ["ssh"]
 diagnostic-tools = ["rterm-fonts/diagnostic-tools"]
 functional-test-observer = ["dep:rterm-functional-tests"]
+native-frame-trace = ["rterm-runtime/frame-trace"]
 
 [dependencies]
 arboard = "3"
@@ -68,6 +69,11 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 wezterm-color-types = "=0.3.0"
 winit = "0.30"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.4"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSScreen", "NSGraphics"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSString", "NSValue", "NSGeometry"] }
 
 [dev-dependencies]
 # Frozen GPU's headless constructor requires an explicit public texture format.

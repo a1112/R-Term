@@ -289,6 +289,17 @@ impl RenderGraph {
         self.nodes.push(GraphNode::Quad { sequence, quad });
     }
 
+    pub(crate) fn push_cell_background(&mut self, rect: PixelRect, color: [u8; 4]) {
+        let next = GpuQuad::new(GpuLayer::CellBackground, rect, color);
+        if let Some(GraphNode::Quad { quad, .. }) = self.nodes.last_mut()
+            && let Some(joined) = quad.join_horizontal(next)
+        {
+            *quad = joined;
+            return;
+        }
+        self.push_quad(next);
+    }
+
     pub fn push_image(&mut self, image: GpuImage) {
         let sequence = self.allocate_sequence();
         self.nodes.push(GraphNode::Image { sequence, image });

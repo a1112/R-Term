@@ -617,3 +617,264 @@ impl Write for DelayedWriter {
         Ok(())
     }
 }
+
+#[test]
+fn window_desktop_split_headers_preserve_terminal_rows_and_target_panes() {
+    use super::workspace_chrome::{
+        DesktopPaneHeaderTarget, desktop_pane_header_target, reserve_desktop_pane_headers,
+    };
+    let first = rterm_core::PaneId::new(1);
+    let second = rterm_core::PaneId::new(2);
+    let third = rterm_core::PaneId::new(3);
+    let mut panes = vec![
+        super::PaneRenderRect {
+            pane_id: first,
+            row: 0,
+            column: 0,
+            rows: 31,
+            columns: 58,
+        },
+        super::PaneRenderRect {
+            pane_id: second,
+            row: 0,
+            column: 59,
+            rows: 15,
+            columns: 59,
+        },
+        super::PaneRenderRect {
+            pane_id: third,
+            row: 16,
+            column: 59,
+            rows: 15,
+            columns: 59,
+        },
+    ];
+    let original = panes.clone();
+    assert!(reserve_desktop_pane_headers(&mut panes));
+    for (rect, old) in panes.iter().zip(&original) {
+        assert_eq!(rect.row, old.row + 1);
+        assert_eq!(rect.rows + 1, old.rows);
+        assert!(super::pane_mouse_cell(*rect, old.row, rect.column).is_none());
+        let body = super::pane_mouse_cell(*rect, rect.row, rect.column).unwrap();
+        assert_eq!((body.row, body.column), (0, 0));
+        assert_eq!(
+            desktop_pane_header_target(&panes, old.row, rect.column),
+            Some(DesktopPaneHeaderTarget::Focus(rect.pane_id))
+        );
+        assert_eq!(
+            desktop_pane_header_target(&panes, old.row, rect.column + rect.columns - 1),
+            Some(DesktopPaneHeaderTarget::Close(rect.pane_id))
+        );
+        assert_eq!(
+            desktop_pane_header_target(&panes, old.row, rect.column + rect.columns - 3),
+            Some(DesktopPaneHeaderTarget::Close(rect.pane_id))
+        );
+        assert_eq!(desktop_pane_header_target(&panes, rect.row, rect.column), None);
+    }
+
+    let mut tiny = original;
+    tiny[1].rows = 1;
+    let before = tiny.clone();
+    assert!(!reserve_desktop_pane_headers(&mut tiny));
+    assert_eq!(tiny, before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_desktop_rendered_header_close_routes_mouse_after_scale_and_resize() {
+    for (scale, width, height, close_active) in [
+        (1.0, 1200, 760, false),
+        (1.0, 1200, 760, true),
+        (1.0, 1000, 700, false),
+        (1.0, 1000, 700, true),
+        (2.0, 1200, 760, false),
+        (2.0, 1200, 760, true),
+        (2.0, 1000, 700, false),
+        (2.0, 1000, 700, true),
+    ] {
+        let mut app = NativeWindowApp::new_with_visual_defaults(None);
+        app.desktop_workspace_for_test = true;
+        app.window_focused = true;
+        app.apply_window_scale_factor(scale);
+        app.font_size = app.default_window_font_size();
+        app.line_height = app.default_window_line_height();
+        app.apply_window_padding_override(None);
+        app.handle_window_resize(PhysicalSize::new(
+            (1200.0 * scale) as u32,
+            (760.0 * scale) as u32,
+        ))
+        .unwrap();
+
+        let first = app.active_pane_id();
+        app.dispatch_app_action(AppAction::SplitPane {
+            pane: first,
+            direction: SplitDirection::Right,
+            launch: None,
+        })
+        .unwrap();
+        let second = app.active_pane_id();
+        app.dispatch_app_action(AppAction::SplitPane {
+            pane: second,
+            direction: SplitDirection::Down,
+            launch: None,
+        })
+        .unwrap();
+        let third = app.active_pane_id();
+        assert_eq!(app.app_shell.pane_ids().len(), 3);
+        app.handle_window_resize(PhysicalSize::new(
+            (f64::from(width) * scale) as u32,
+            (f64::from(height) * scale) as u32,
+        ))
+        .unwrap();
+
+        let target_pane = if close_active { third } else { second };
+        let target_program = app
+            .app_shell
+            .active_tab()
+            .panes()
+            .iter()
+            .find(|pane| pane.id() == target_pane)
+            .unwrap()
+            .launch()
+            .program()
+            .to_owned();
+        app.skip_close_confirmation_for_processes_named =
+            vec![super::process_file_name(&target_program).to_owned()];
+        assert!(app.should_skip_close_confirmation(&WindowCloseTarget::Pane(target_pane)));
+        app.handle_pane_pty_output(target_pane, b"H").unwrap();
+
+        let layout = app.pane_render_layout();
+        assert!(layout.desktop_headers);
+        let left_before = *layout.panes.iter().find(|pane| pane.pane_id == first).unwrap();
+        let surviving_right = if close_active { second } else { third };
+        let right_before = *layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane_id == surviving_right)
+            .unwrap();
+        let target = layout
+            .panes
+            .iter()
+            .find(|pane| pane.pane_id == target_pane)
+            .copied()
+            .unwrap();
+        let header_row = target.row - 1;
+        let close_column = target.column + target.columns - 1;
+        let snapshot = app.render_snapshot();
+        assert_eq!(
+            snapshot_cell(&snapshot, header_row, close_column).unwrap().ch,
+            '×'
+        );
+        assert_eq!(
+            snapshot_cell(&snapshot, target.row, target.column).unwrap().ch,
+            'H'
+        );
+
+        let frame = app.frame_content_placement();
+        let rail = (f64::from(width) * 0.18).clamp(164.0, 218.0);
+        assert_eq!(frame.x, ((rail + 18.0) * scale).round() as u32);
+        assert_eq!(frame.y, (66.0 * scale) as u32);
+        let focus_point = PhysicalPosition::new(
+            f64::from(frame.x + u32::from(target.column + 3) * app.cell_width())
+                + f64::from(app.cell_width()) / 2.0,
+            f64::from(frame.y + u32::from(header_row) * app.cell_height())
+                + f64::from(app.cell_height()) / 2.0,
+        );
+        app.handle_cursor_moved(focus_point).unwrap();
+        assert!(
+            app.handle_mouse_input(ElementState::Pressed, MouseButton::Left)
+                .unwrap()
+        );
+        assert!(
+            app.handle_mouse_input(ElementState::Released, MouseButton::Left)
+                .unwrap()
+        );
+        assert_eq!(app.active_pane_id(), target_pane);
+        if !close_active {
+            app.dispatch_app_action(AppAction::ActivatePane { pane: third })
+                .unwrap();
+        }
+        let point = PhysicalPosition::new(
+            f64::from(frame.x + u32::from(close_column) * app.cell_width())
+                + f64::from(app.cell_width()) / 2.0,
+            f64::from(frame.y + u32::from(header_row) * app.cell_height())
+                + f64::from(app.cell_height()) / 2.0,
+        );
+        app.handle_cursor_moved(point).unwrap();
+        assert_eq!(
+            app.workspace_chrome_frame_cell_at_mouse(),
+            Some((close_column, header_row))
+        );
+        assert!(
+            app.handle_mouse_input(ElementState::Pressed, MouseButton::Left)
+                .unwrap()
+        );
+        assert!(
+            app.handle_mouse_input(ElementState::Released, MouseButton::Left)
+                .unwrap()
+        );
+        let expected = if close_active {
+            vec![first, second]
+        } else {
+            vec![first, third]
+        };
+        assert_eq!(app.app_shell.pane_ids(), expected);
+        if !close_active {
+            assert_eq!(app.active_pane_id(), third);
+        }
+        assert!(app.close_confirmation.is_none());
+        for pane in &expected {
+            app.handle_pane_pty_output(*pane, b"Z").unwrap();
+        }
+        let surviving_layout = app.pane_render_layout();
+        assert_eq!(surviving_layout.panes.len(), 2);
+        let left_after = surviving_layout
+            .panes
+            .iter()
+            .find(|rect| rect.pane_id == first)
+            .unwrap();
+        let right_after = surviving_layout
+            .panes
+            .iter()
+            .find(|rect| rect.pane_id == surviving_right)
+            .unwrap();
+        assert_eq!(*left_after, left_before);
+        assert_eq!(
+            (right_after.column, right_after.columns),
+            (right_before.column, right_before.columns)
+        );
+        assert_eq!((right_after.row, right_after.rows), (left_before.row, left_before.rows));
+        let mut occupied = std::collections::HashSet::new();
+        for rect in &surviving_layout.panes {
+            assert!(rect.rows > 0 && rect.columns > 0);
+            for row in rect.row - 1..rect.row + rect.rows {
+                for column in rect.column..rect.column + rect.columns {
+                    assert!(occupied.insert((row, column)), "overlapping pane cells");
+                }
+            }
+        }
+        for separator in &surviving_layout.separators {
+            for row in separator.row..separator.row + separator.rows {
+                for column in separator.column..separator.column + separator.columns {
+                    assert!(occupied.insert((row, column)), "separator overlaps pane");
+                }
+            }
+        }
+        let grid = app.window_terminal_size_for_layout();
+        assert_eq!(occupied.len(), usize::from(grid.rows) * usize::from(grid.columns));
+        let surviving_snapshot = app.render_snapshot();
+        for pane in &expected {
+            let rect = surviving_layout
+                .panes
+                .iter()
+                .find(|rect| rect.pane_id == *pane)
+                .unwrap();
+            assert_eq!(
+                snapshot_cell(&surviving_snapshot, rect.row, rect.column)
+                    .unwrap()
+                    .ch,
+                'Z'
+            );
+        }
+    }
+}

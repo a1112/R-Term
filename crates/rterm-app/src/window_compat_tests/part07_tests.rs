@@ -1876,7 +1876,7 @@
         );
         assert_eq!(
             base_cell.background,
-            rterm_terminal::Color::Rgb(0x1b, 0x2b, 0x44)
+            rterm_terminal::Color::Rgb(0x20, 0x34, 0x2f)
         );
         assert_eq!(
             base_cell.underline_style,
@@ -1944,7 +1944,7 @@
         );
         assert_eq!(
             plain_cell.background,
-            rterm_terminal::Color::Rgb(0x1b, 0x2b, 0x44)
+            rterm_terminal::Color::Rgb(0x20, 0x34, 0x2f)
         );
     }
 

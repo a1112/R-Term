@@ -27,6 +27,7 @@ screenshot="$evidence_directory/failure-screenshot.png"
 root_pid=""
 owned_pids=()
 owned_start_times=()
+pty_interaction="not-completed"
 
 descendants() {
   local parent child
@@ -72,6 +73,12 @@ session_started() { [[ -n "$(session_descendants "$root_pid")" ]]; }
 session_stopped() { [[ -z "$(session_descendants "$root_pid")" ]]; }
 process_start_time() {
   local pid="$1" stat rest state
+  if [[ "$input_backend" == macos ]]; then
+    read -r state rest < <(ps -p "$pid" -o state= -o lstart= 2>/dev/null) || return 1
+    [[ "$state" != Z* && "$state" != X* && -n "$rest" ]] || return 1
+    printf '%s\n' "$rest"
+    return 0
+  fi
   [[ -r "/proc/$pid/stat" ]] || return 1
   IFS= read -r stat <"/proc/$pid/stat" || return 1
   rest="${stat##*) }"
@@ -122,6 +129,12 @@ input() {
   esac
 }
 
+window_closed() {
+  local status=0
+  input has-window || status=$?
+  [[ "$status" == 1 ]]
+}
+
 save_process_tree() {
   local remaining=0 index pid separator=""
   printf '{"schema":1,"root_process_id":%s,"owned_process_ids":[' "$root_pid" >"$process_tree"
@@ -132,8 +145,8 @@ save_process_tree() {
     process_is_owned_live "$index" && remaining=$((remaining + 1))
   done
   root_exited || remaining=$((remaining + 1))
-  printf '],"remaining_owned_processes":%s,"reaped":%s,"pty_interaction":"exit 7"}\n' \
-    "$remaining" "$([[ "$remaining" == 0 ]] && echo true || echo false)" >>"$process_tree"
+  printf '],"remaining_owned_processes":%s,"reaped":%s,"pty_interaction":"%s"}\n' \
+    "$remaining" "$([[ "$remaining" == 0 ]] && echo true || echo false)" "$pty_interaction" >>"$process_tree"
 }
 
 save_screenshot() {
@@ -172,8 +185,17 @@ input focus
 input type "exit 7"
 input key enter
 wait_condition 15 "production Tauri PTY child did not exit after OS keyboard input" session_stopped
-input window close
-wait_condition 10 "production Tauri did not exit after its OS close action" root_exited
+pty_interaction="exit 7"
+if [[ "$input_backend" == macos ]]; then
+  input key w super shift
+  wait_condition 10 "production Tauri window did not close" window_closed
+  root_alive || { echo "production Tauri exited when its last window closed" >&2; exit 1; }
+  input quit
+  wait_condition 10 "production Tauri did not exit after the system quit request" root_exited
+else
+  input window close
+  wait_condition 10 "production Tauri did not exit after its OS close action" root_exited
+fi
 wait "$root_pid"
 if ! wait_condition 45 "production Tauri left an owned helper process" all_owned_exited; then
   dump_live_owned_processes

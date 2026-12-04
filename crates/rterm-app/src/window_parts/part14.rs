@@ -2361,9 +2361,11 @@ fn native_window_key_assignment_entries() -> Vec<WindowCommandPaletteEntry> {
 }
 
 fn native_window_default_key_assignment_enabled(assignment: &NativeWindowKeyAssignment) -> bool {
-    cfg!(target_os = "macos")
-        || assignment.keys != "SUPER+H"
-        || assignment.command != WindowCommand::HideApplication
+    match assignment.keys {
+        "SUPER+H" | "SUPER+`" | "SUPER+SHIFT+~" | "CTRL+SUPER+F" => cfg!(target_os = "macos"),
+        "CTRL+SHIFT+~" => !cfg!(target_os = "macos"),
+        _ => true,
+    }
 }
 
 fn window_key_assignment_entry(keys: &str, command: WindowCommand) -> WindowCommandPaletteEntry {
@@ -2891,6 +2893,18 @@ const NATIVE_WINDOW_KEY_ASSIGNMENTS: &[NativeWindowKeyAssignment] = &[
         command: WindowCommand::SpawnWindow,
     },
     NativeWindowKeyAssignment {
+        keys: "SUPER+`",
+        command: WindowCommand::ActivateWindowRelative(1),
+    },
+    NativeWindowKeyAssignment {
+        keys: "SUPER+SHIFT+~",
+        command: WindowCommand::ActivateWindowRelative(-1),
+    },
+    NativeWindowKeyAssignment {
+        keys: "CTRL+SHIFT+~",
+        command: WindowCommand::ActivateWindowRelative(1),
+    },
+    NativeWindowKeyAssignment {
         keys: "CTRL+SHIFT+W",
         command: WindowCommand::CloseCurrentTab { confirm: true },
     },
@@ -3033,6 +3047,10 @@ const NATIVE_WINDOW_KEY_ASSIGNMENTS: &[NativeWindowKeyAssignment] = &[
     },
     NativeWindowKeyAssignment {
         keys: "ALT+ENTER",
+        command: WindowCommand::ToggleFullScreen,
+    },
+    NativeWindowKeyAssignment {
+        keys: "CTRL+SUPER+F",
         command: WindowCommand::ToggleFullScreen,
     },
     NativeWindowKeyAssignment {
@@ -5645,18 +5663,6 @@ fn visual_bell_intensity(visual_bell: NativeVisualBell, elapsed: Duration) -> Op
 
     let progress = duration_progress(elapsed.saturating_sub(fade_in), fade_out);
     Some(1.0 - easing_value(visual_bell.fade_out_function, progress))
-}
-
-fn snapshot_has_active_text_blink(
-    snapshot: &TerminalRenderSnapshot,
-    regular_blink_active: bool,
-    rapid_blink_active: bool,
-) -> bool {
-    snapshot.iter_cells().any(|cell| {
-        cell.blink
-            && ((regular_blink_active && !cell.rapid_blink)
-                || (rapid_blink_active && cell.rapid_blink))
-    })
 }
 
 fn inline_image_may_animate(image: &RenderInlineImage) -> bool {

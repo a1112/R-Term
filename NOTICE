@@ -13,3 +13,7 @@ This distribution includes locally patched source copies of these projects:
 Their license texts are retained in the corresponding directories under
 `vendor/`. The complete third-party dependency and license inventory is
 generated from the locked dependency graph by the release workflow.
+
+R-Term also bundles zsh-syntax-highlighting 0.8.0 under the BSD 3-Clause
+license. Its copyright notice and license are in
+`crates/rterm-pty/vendor/zsh-syntax-highlighting/COPYING.md`.

@@ -6,9 +6,8 @@ impl NativeWindowApp {
             return false;
         }
 
-        self.pane_snapshots().any(|snapshot| {
-            snapshot_has_active_text_blink(snapshot, regular_blink_active, rapid_blink_active)
-        })
+        self.pane_snapshots()
+            .any(|snapshot| snapshot.has_text_blink(regular_blink_active, rapid_blink_active))
     }
 
     fn has_active_visual_bell_at(&self, now: Instant) -> bool {
@@ -62,8 +61,19 @@ impl NativeWindowApp {
     }
 
     fn pane_snapshots(&self) -> impl Iterator<Item = &TerminalRenderSnapshot> {
-        std::iter::once(&self.snapshot)
-            .chain(self.pane_runtimes.values().map(|runtime| &runtime.snapshot))
+        let tab = self.app_shell.active_tab();
+        let zoomed = tab.zoomed_pane_id();
+        let active = tab.active_pane_id();
+        tab.panes().iter().filter_map(move |pane| {
+            let pane = pane.id();
+            if zoomed.is_some_and(|zoomed| zoomed != pane) {
+                return None;
+            }
+            if pane == active {
+                return Some(&self.snapshot);
+            }
+            self.pane_runtimes.get(&pane).map(|runtime| &runtime.snapshot)
+        })
     }
 
     fn handle_pane_pty_output(
@@ -3356,6 +3366,38 @@ impl NativeWindowApp {
         state: ElementState,
         button: MouseButton,
     ) -> bool {
+        if self.has_desktop_workspace() {
+            if button != MouseButton::Left
+                || state != ElementState::Pressed
+                || self.higher_level_ui_blocks_pane_surface_mouse()
+            {
+                return false;
+            }
+            let Some((column, row)) = self.workspace_chrome_frame_cell_at_mouse() else {
+                return false;
+            };
+            let layout = self.pane_render_layout();
+            if !layout.desktop_headers {
+                return false;
+            }
+            let Some(target) =
+                workspace_chrome::desktop_pane_header_target(&layout.panes, row, column)
+            else {
+                return false;
+            };
+            self.mark_ui_left_press_consumed(state, button);
+            match target {
+                workspace_chrome::DesktopPaneHeaderTarget::Close(pane) => {
+                    self.request_close_confirmation_or_close(WindowCloseTarget::Pane(pane));
+                }
+                workspace_chrome::DesktopPaneHeaderTarget::Focus(pane) => {
+                    if let Err(error) = self.dispatch_app_action(AppAction::ActivatePane { pane }) {
+                        eprintln!("pane header focus error: {error:?}");
+                    }
+                }
+            }
+            return true;
+        }
         if !self.workspace_chrome_enabled() {
             return false;
         }
@@ -3495,11 +3537,19 @@ impl NativeWindowApp {
     }
 
     fn workspace_chrome_pane_header_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
-        if !self.workspace_chrome_enabled() || self.tab_bar_at_bottom {
+        if !layout.desktop_headers && (!self.workspace_chrome_enabled() || self.tab_bar_at_bottom) {
             return Vec::new();
         }
         let active_pane = self.app_shell.active_pane_id();
         let tab = self.app_shell.active_tab();
+        let tab_index = self
+            .app_shell
+            .active_workspace()
+            .tabs()
+            .iter()
+            .position(|candidate| candidate.id() == tab.id())
+            .unwrap_or_default()
+            + 1;
         layout
             .panes
             .iter()
@@ -3508,7 +3558,25 @@ impl NativeWindowApp {
                 let shell = pane_launch_display_program(pane.launch());
                 let title = self
                     .pane_title(rect.pane_id)
-                    .unwrap_or_else(|| shell.to_owned());
+                    .filter(|title| {
+                        !layout.desktop_headers || *title != compact_terminal_tab_title(shell)
+                    })
+                    .unwrap_or_else(|| {
+                        if layout.desktop_headers {
+                            let pane_index = tab
+                                .panes()
+                                .iter()
+                                .position(|pane| pane.id() == rect.pane_id)
+                                .unwrap_or_default();
+                            if pane_index == 0 {
+                                format!("Terminal {tab_index}")
+                            } else {
+                                format!("Terminal {tab_index} · Pane {}", pane_index + 1)
+                            }
+                        } else {
+                            shell.to_owned()
+                        }
+                    });
                 let cwd = self
                     .pane_launch_current_working_dir(rect.pane_id)
                     .unwrap_or("");
@@ -3524,7 +3592,11 @@ impl NativeWindowApp {
                     active: rect.pane_id == active_pane,
                     attention: pane.has_unseen_output(),
                 };
-                Some(workspace_chrome::pane_header_cells(&spec))
+                Some(if layout.desktop_headers {
+                    workspace_chrome::desktop_pane_header_cells(&spec)
+                } else {
+                    workspace_chrome::pane_header_cells(&spec)
+                })
             })
             .flatten()
             .collect()
@@ -3865,7 +3937,7 @@ impl NativeWindowApp {
         let terminal = self.window_terminal_size_for_layout();
         let terminal_width = u32::from(terminal.columns).saturating_mul(self.cell_width());
         let terminal_height = u32::from(terminal.rows).saturating_mul(self.cell_height());
-        let padding = window_padding_pixels_for_terminal_size(
+        let mut padding = window_padding_pixels_for_terminal_size(
             self.window_padding,
             terminal_width,
             terminal_height,
@@ -3873,6 +3945,10 @@ impl NativeWindowApp {
             self.cell_height(),
             self.window_dpi,
         );
+        let ui = self.desktop_workspace_insets(self.frame_width, self.frame_height);
+        padding.left = padding.left.saturating_add(ui.left);
+        padding.top = padding.top.saturating_add(ui.top);
+        padding.bottom = padding.bottom.saturating_add(ui.bottom);
         let available_width = self.frame_width.saturating_sub(padding.horizontal());
         let available_height = self.frame_height.saturating_sub(padding.vertical());
         if !self.window_content_alignment_is_configured() {
@@ -3981,7 +4057,7 @@ impl NativeWindowApp {
     }
 
     fn tab_bar_is_visible(&self) -> bool {
-        self.enable_tab_bar
+        !self.has_desktop_workspace() && self.enable_tab_bar
             && !(self.hide_tab_bar_if_only_one_tab
                 && self.app_shell.active_workspace().tabs().len() == 1)
     }
@@ -4127,7 +4203,10 @@ impl NativeWindowApp {
                 self.foreground_text_hsb,
                 self.text_background_opacity,
                 self.window_background_opacity,
-                (rect.pane_id != active_pane).then_some(self.inactive_pane_hsb),
+                (rect.pane_id != active_pane
+                    && (!self.has_desktop_workspace()
+                        || self.config_overrides.inactive_pane_hsb.is_some()))
+                .then_some(self.inactive_pane_hsb),
                 self.text_min_contrast_ratio,
                 self.bold_brightens_ansi_colors,
             );
@@ -4504,7 +4583,7 @@ impl NativeWindowApp {
             panes,
             tab.zoomed_pane_id(),
         ));
-        PaneRenderLayout {
+        let mut layout = PaneRenderLayout {
             panes: native
                 .panes
                 .into_iter()
@@ -4529,7 +4608,13 @@ impl NativeWindowApp {
                     new_pane: separator.new_pane,
                 })
                 .collect(),
+            desktop_headers: false,
+        };
+        if self.has_desktop_workspace() {
+            layout.desktop_headers =
+                workspace_chrome::reserve_desktop_pane_headers(&mut layout.panes);
         }
+        layout
     }
 
     fn split_pane_source_size_delta_for_active_pane(
@@ -4554,7 +4639,7 @@ impl NativeWindowApp {
     }
 
     fn pane_close_button_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
-        if self.workspace_chrome_enabled() {
+        if self.workspace_chrome_enabled() || self.has_desktop_workspace() {
             return Vec::new();
         }
         self.pane_close_button_targets(layout)
@@ -4725,7 +4810,10 @@ impl NativeWindowApp {
         &self,
         layout: &PaneRenderLayout,
     ) -> Vec<(rterm_core::PaneId, u16, u16)> {
-        if layout.panes.len() <= 1 || self.higher_level_ui_blocks_pane_surface_mouse() {
+        if self.has_desktop_workspace()
+            || layout.panes.len() <= 1
+            || self.higher_level_ui_blocks_pane_surface_mouse()
+        {
             return Vec::new();
         }
 
@@ -4780,8 +4868,8 @@ impl NativeWindowApp {
 
     fn pane_separator_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
         let active_pane = self.app_shell.active_pane_id();
-        let compact_default =
-            self.workspace_chrome_enabled() && self.config_overrides.split_color.is_none();
+        let compact_default = (self.workspace_chrome_enabled() || self.has_desktop_workspace())
+            && self.config_overrides.split_color.is_none();
         let mut cells = Vec::new();
         for separator in &layout.separators {
             let active = separator.source_pane == active_pane || separator.new_pane == active_pane;
@@ -5826,10 +5914,7 @@ impl NativeWindowApp {
                     && self.tab_bar_active_tab_colors == DEFAULT_TAB_BAR_ACTIVE_TAB_COLORS
                     && matches!(&tab.title, NativeTabTitle::Text(_))
                 {
-                    // A thin cyan underline is the only fixed active-tab
-                    // affordance in the compact chrome.  It stays in the
-                    // cell style so the GPU/CPU renderers share the same
-                    // output and custom tab-bar colors remain compatible.
+                    // Both renderers draw the active indicator from the tab cells.
                     TabBarSegmentStyle {
                         underline_color: DEFAULT_MODERN_ACTIVE_TAB_UNDERLINE,
                         underline_style: UnderlineStyle::Single,

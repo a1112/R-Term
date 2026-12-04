@@ -3512,6 +3512,7 @@
                 }])
                 .collect(),
             separators: Vec::new(),
+            desktop_headers: false,
         };
         let cells = app.pane_close_button_cells(&layout);
 

@@ -9,19 +9,22 @@
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "test:renderer": "playwright test --config=playwright.renderer.config.ts",
     "test:e2e:production": "playwright test --config=playwright.production.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@r-ui/macos-surfaces": "file:vendor/r-ui-macos-surfaces-0.1.0.tgz",
     "@tauri-apps/api": "^2.11.1",
     "@xterm/addon-fit": "^0.11.0",
-    "@xterm/addon-webgl": "^0.19.0",
-    "@xterm/xterm": "^6.0.0"
+    "@xterm/addon-webgl": "0.19.0",
+    "@xterm/xterm": "6.0.0"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.62.1",
     "@types/node": "^24.0.0",
+    "esbuild": "0.28.1",
     "eslint": "10.8.1",
     "globals": "^16.0.0",
     "typescript": "^5.9.0",

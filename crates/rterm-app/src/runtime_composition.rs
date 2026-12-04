@@ -347,6 +347,12 @@ impl WindowPaneRuntime {
         self.token_for_pane(pane).is_some()
     }
 
+    /// Release the host's coalesced redraw request once winit starts the frame.
+    pub(crate) fn acknowledge_window_redraw(&mut self) -> Result<(), Box<dyn Error>> {
+        self.host.handle(PlatformEvent::RedrawRequested)?;
+        Ok(())
+    }
+
     #[cfg(test)]
     fn active_token(&self) -> PaneToken {
         self.token
@@ -855,6 +861,8 @@ impl HostPorts for RuntimePorts {
             .hub
             .drain_pane(pane, max_batches)
             .ok_or_else(|| Self::unavailable("pane drain target is stale"))?;
+        let newest_effect_revision = drain.effects.last().map(|effect| effect.revision);
+        let completed_revision = drain.completed_revision;
         let batches = self.pending_runtime_batches.entry(pane).or_default();
         for published in drain.effects {
             batches
@@ -866,9 +874,10 @@ impl HostPorts for RuntimePorts {
                 .effects
                 .push(published.effect);
         }
-        let mut ready_revisions = Vec::new();
-        if let Some(frame) = drain.frame {
-            let revision = frame.revision;
+        if let (Some(frame), Some(revision)) = (drain.frame, completed_revision) {
+            // A completed effect-only revision can carry an older committed
+            // frame. Apply it at the completion revision so previously
+            // delivered effects cannot make the frame stale.
             batches
                 .entry(revision)
                 .or_insert_with(|| DrainBatch {
@@ -876,13 +885,18 @@ impl HostPorts for RuntimePorts {
                     effects: Vec::new(),
                 })
                 .frame = Some(frame);
-            ready_revisions.extend(
-                batches
-                    .keys()
-                    .copied()
-                    .take_while(|candidate| *candidate <= revision),
-            );
         }
+        // Effects for each pane arrive in revision order. Seeing the first
+        // effect of a newer revision closes the earlier groups even while
+        // the mailbox stays busy and no final completion is ready.
+        let ready_revisions = batches
+            .keys()
+            .copied()
+            .take_while(|candidate| {
+                completed_revision.is_some_and(|revision| *candidate <= revision)
+                    || newest_effect_revision.is_some_and(|revision| *candidate < revision)
+            })
+            .collect::<Vec<_>>();
         let batches = ready_revisions
             .into_iter()
             .filter_map(|revision| {
@@ -1146,6 +1160,39 @@ mod tests {
     }
 
     #[test]
+    fn native_frame_acknowledgement_rearms_the_runtime_redraw_request() {
+        let (mut runtime, driver, pane) =
+            runtime_with_queued_output_batches(1, Arc::new(|| {}));
+        let first = runtime.poll().expect("drain first runtime frame");
+        assert!(first
+            .iter()
+            .any(|event| matches!(event, super::RuntimeHostEvent::RequestRedraw)));
+        assert!(runtime.host.state().presentation.redraw_pending);
+
+        runtime
+            .acknowledge_window_redraw()
+            .expect("acknowledge winit redraw");
+        assert!(!runtime.host.state().presentation.redraw_pending);
+        driver.push_reads([ReadAction::bytes(b"next".to_vec()), ReadAction::Block]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = runtime.poll().expect("drain next runtime frame");
+            if events
+                .iter()
+                .any(|event| matches!(event, super::RuntimeHostEvent::RequestRedraw))
+            {
+                assert!(runtime.contains_pane(pane));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second frame did not request redraw"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
     fn close_drains_every_published_runtime_batch_before_closed_event() {
         const OUTPUT_BATCHES: usize = 70;
         let (mut runtime, driver, pane) =
@@ -1256,7 +1303,7 @@ mod tests {
         let payload = b"\x1b[?1000hX\x1b[?1000l".repeat(80);
         let (transport, driver) = ScriptedTransport::new(
             [ReadAction::bytes(payload.clone()), ReadAction::Block],
-            [WriteAction::accept(usize::MAX)],
+            [WriteAction::accept(usize::MAX), WriteAction::accept(usize::MAX)],
             [],
         );
         let pane = PaneId::new(201);
@@ -1311,6 +1358,28 @@ mod tests {
             "fixture must exceed one bounded host turn: {metrics:?}"
         );
         assert_eq!(observed, payload);
+
+        runtime.acknowledge_window_redraw().expect("clear the prior redraw");
+        driver.push_reads([ReadAction::bytes(b"\x1b[?2026hheld\x07"), ReadAction::Block]);
+        driver.wait_until_reader_blocked();
+        runtime.submit_input_to_pane(pane, b"held").expect("barrier input");
+        driver.wait_until_accepted_write_len("barrierheld".len());
+        assert_eq!(driver.accepted_writes(), b"barrierheld");
+
+        let mut held_events = Vec::new();
+        loop {
+            held_events.extend(runtime.poll().expect("drain synchronized effects"));
+            if !runtime.needs_poll() {
+                break;
+            }
+        }
+        assert!(held_events.iter().any(|event| matches!(event, super::RuntimeHostEvent::Bell { count: 1, .. })));
+        assert!(held_events.iter().any(|event| matches!(event, super::RuntimeHostEvent::ModeChange {
+            change: rterm_runtime::TerminalModeChange::SynchronizedOutput(true), ..
+        })));
+        assert!(!held_events.iter().any(|event| matches!(event,
+            super::RuntimeHostEvent::Frame { .. } | super::RuntimeHostEvent::RequestRedraw
+        )));
     }
 
     #[test]

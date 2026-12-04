@@ -1123,8 +1123,7 @@ impl Default for NativeAppliedInputConfig {
             allow_download_protocols: DEFAULT_ALLOW_DOWNLOAD_PROTOCOLS,
             xcursor_theme: None,
             xcursor_size: None,
-            palette_max_key_assigments_for_action:
-                DEFAULT_PALETTE_MAX_KEY_ASSIGMENTS_FOR_ACTION,
+            palette_max_key_assigments_for_action: DEFAULT_PALETTE_MAX_KEY_ASSIGMENTS_FOR_ACTION,
             allow_win32_input_mode: DEFAULT_ALLOW_WIN32_INPUT_MODE,
             treat_left_ctrlalt_as_altgr: DEFAULT_TREAT_LEFT_CTRLALT_AS_ALTGR,
             send_composed_key_when_left_alt_is_pressed:
@@ -1370,15 +1369,13 @@ impl Default for NativeAppliedConfig {
             harfbuzz_features: Vec::new(),
             font_dirs: Vec::new(),
             font_locator: DEFAULT_FONT_LOCATOR,
-            use_cap_height_to_scale_fallback_fonts:
-                DEFAULT_USE_CAP_HEIGHT_TO_SCALE_FALLBACK_FONTS,
+            use_cap_height_to_scale_fallback_fonts: DEFAULT_USE_CAP_HEIGHT_TO_SCALE_FALLBACK_FONTS,
             ignore_svg_fonts: DEFAULT_IGNORE_SVG_FONTS,
             sort_fallback_fonts_by_coverage: DEFAULT_SORT_FALLBACK_FONTS_BY_COVERAGE,
             search_font_dirs_for_fallback: DEFAULT_SEARCH_FONT_DIRS_FOR_FALLBACK,
             custom_block_glyphs: DEFAULT_CUSTOM_BLOCK_GLYPHS,
             anti_alias_custom_block_glyphs: DEFAULT_ANTI_ALIAS_CUSTOM_BLOCK_GLYPHS,
-            allow_square_glyphs_to_overflow_width:
-                DEFAULT_ALLOW_SQUARE_GLYPHS_TO_OVERFLOW_WIDTH,
+            allow_square_glyphs_to_overflow_width: DEFAULT_ALLOW_SQUARE_GLYPHS_TO_OVERFLOW_WIDTH,
             freetype_load_target: DEFAULT_FREETYPE_LOAD_TARGET,
             freetype_render_target: DEFAULT_FREETYPE_LOAD_TARGET,
             freetype_load_flags: None,
@@ -1428,6 +1425,10 @@ enum NativeStartupMode {
 struct NativeStartupState {
     mode: NativeStartupMode,
     diagnostic_gpu_backend: Option<rterm_diagnostics::DiagnosticGpuBackend>,
+    initial_size_override: Option<TerminalSize>,
+    geometry_save_deadline: Option<Instant>,
+    normal_geometry: Cell<Option<native_window_geometry::Geometry>>,
+    restored_layout: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1466,10 +1467,8 @@ struct NativeWindowApp {
     // Prompts are keyed by pane so a slow host-key or secret decision in one
     // SSH pane cannot overwrite another pane's independent connection.
     #[cfg(feature = "ssh")]
-    ssh_host_key_prompts: HashMap<
-        rterm_core::PaneId,
-        (HostKeyChallenge, mpsc::SyncSender<HostKeyDecision>),
-    >,
+    ssh_host_key_prompts:
+        HashMap<rterm_core::PaneId, (HostKeyChallenge, mpsc::SyncSender<HostKeyDecision>)>,
     #[cfg(feature = "ssh")]
     ssh_secret_prompts: HashMap<rterm_core::PaneId, SshSecretPromptState>,
     ssh_connection_states: HashMap<rterm_core::PaneId, ConnectionState>,
@@ -1502,8 +1501,7 @@ struct NativeWindowApp {
     session_tty_name: Option<String>,
     writer: Option<Box<dyn Write + Send>>,
     ssh_writer_senders: HashMap<rterm_core::PaneId, mpsc::Sender<NativeSshCommand>>,
-    ssh_writer_cancellations:
-        HashMap<rterm_core::PaneId, Arc<std::sync::atomic::AtomicBool>>,
+    ssh_writer_cancellations: HashMap<rterm_core::PaneId, Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "ssh")]
     ssh_connection_cancellations:
         HashMap<rterm_core::PaneId, rterm_ssh::RusshConnectionCancellation>,
@@ -1520,6 +1518,16 @@ struct NativeWindowInteractionState {
     modifiers: ModifiersState,
     left_alt_pressed: bool,
     right_alt_pressed: bool,
+    #[cfg(target_os = "macos")]
+    desktop_workspace: Option<rterm_native::macos_workspace::Workspace>,
+    #[cfg(target_os = "macos")]
+    display_refresh: Option<NativeDisplayRefresh>,
+    #[cfg(target_os = "macos")]
+    desktop_workspace_state: RefCell<Option<serde_json::Value>>,
+    #[cfg(target_os = "macos")]
+    desktop_workspace_live: Cell<Option<(bool, bool, u16, u16)>>,
+    #[cfg(all(test, target_os = "macos"))]
+    desktop_workspace_for_test: bool,
     active_ui: PaneUiState,
     mouse_pixel_position: Option<PhysicalPosition<f64>>,
     rendered_tab_bar_layout: RefCell<Option<TabBarVisibleLayout>>,
@@ -1595,6 +1603,9 @@ struct NativeWindowHostState {
     lua_command_palette_entries: Vec<NativeCommandPaletteEntry>,
     lua_emit_event_handlers: BTreeMap<String, Vec<NativeLuaEmitEventHandler>>,
     last_redraw_request_at: Option<Instant>,
+    // A cadence-controlled request is already in winit's per-window queue.
+    // Its slot must not be reserved a second time before RedrawRequested.
+    cadence_redraw_queued: bool,
     last_animation_redraw_request_at: Option<Instant>,
     last_status_update_at: Option<Instant>,
     #[cfg(test)]
@@ -1698,15 +1709,16 @@ fn hide_native_application(_event_loop: &ActiveEventLoop) {}
 
 struct NativeWindowManager {
     startup_app: Option<Box<NativeWindowApp>>,
+    session_path: Option<PathBuf>,
+    session_save_after: Option<Instant>,
+    restored_window_focus: Option<rterm_core::WindowId>,
+    last_focused_window: Option<rterm_core::WindowId>,
     #[allow(dead_code)]
     config_lifecycle: Option<Box<NativeConfigLifecycle>>,
     deferred_config_pending: bool,
     deferred_config_receiver: Option<
         mpsc::Receiver<
-            Result<
-                crate::config_lifecycle::NativeConfigLoadAttempt<NativeConfigSnapshot>,
-                String,
-            >,
+            Result<crate::config_lifecycle::NativeConfigLoadAttempt<NativeConfigSnapshot>, String>,
         >,
     >,
     deferred_config_thread: Option<thread::JoinHandle<()>>,
@@ -1738,9 +1750,7 @@ const fn should_spawn_transport_during_materialization(
     benchmark_startup: bool,
     suppress_transport_start: bool,
 ) -> bool {
-    matches!(renderer_mode, RendererMode::Gpu)
-        && !benchmark_startup
-        && !suppress_transport_start
+    matches!(renderer_mode, RendererMode::Gpu) && !benchmark_startup && !suppress_transport_start
 }
 
 impl NativeWindowManager {
@@ -1749,6 +1759,10 @@ impl NativeWindowManager {
         let quit_when_all_windows_are_closed = startup_app.quit_when_all_windows_are_closed;
         Self {
             startup_app: Some(startup_app),
+            session_path: None,
+            session_save_after: None,
+            restored_window_focus: None,
+            last_focused_window: None,
             config_lifecycle: None,
             deferred_config_pending: false,
             deferred_config_receiver: None,
@@ -1782,6 +1796,7 @@ impl NativeWindowManager {
             .chain(self.pending_apps.iter_mut())
             .chain(self.retired_apps.iter_mut())
         {
+            app.flush_native_window_geometry();
             app.stop_active_runtime();
             if let Some(mut worker) = app.runtime.take_worker() {
                 worker.shutdown();
@@ -1855,7 +1870,9 @@ impl NativeWindowManager {
             return Ok(());
         };
         let window_id = self.materialize_app(event_loop, app)?;
-        self.request_window_focus(window_id);
+        if self.restored_window_focus.is_none() {
+            self.request_window_focus(window_id);
+        }
         Ok(())
     }
 
@@ -1870,13 +1887,22 @@ impl NativeWindowManager {
             let window_id = self.materialize_app(event_loop, app)?;
             materialized_window_ids.push(window_id);
         }
-        let focus_window_id =
+        if pending_len != 0 {
+            self.schedule_window_session_save();
+        }
+        let restored_focus = self.restored_window_focus.take().and_then(|id| {
+            self.windows
+                .iter()
+                .find_map(|(window_id, app)| (app.app_window_id == id).then_some(*window_id))
+        });
+        let focus_window_id = restored_focus.or_else(|| {
             materialized_window_ids
                 .into_iter()
                 .enumerate()
                 .find_map(|(index, window_id)| {
                     should_focus_materialized_window(index, pending_len).then_some(window_id)
-                });
+                })
+        });
         if let Some(window_id) = focus_window_id {
             self.request_window_focus(window_id);
         }
@@ -1889,7 +1915,7 @@ impl NativeWindowManager {
         mut app: Box<NativeWindowApp>,
     ) -> Result<winit::window::WindowId, Box<dyn Error>> {
         self.refresh_app_to_current_base(&mut app);
-        app.create_window(event_loop)?;
+        app.create_window(event_loop, self.windows.len())?;
         if should_spawn_transport_during_materialization(
             app.renderer_mode,
             app.is_benchmark_startup(),
@@ -1928,14 +1954,13 @@ impl NativeWindowManager {
                         target.window_id = destination_window_id;
                     }
                 }
-                self.pane_event_routes
-                    .insert(
-                        (source_window_id, pane_id),
-                        PaneEventRoute {
-                            window_id: destination_window_id,
-                            pane_id,
-                        },
-                    );
+                self.pane_event_routes.insert(
+                    (source_window_id, pane_id),
+                    PaneEventRoute {
+                        window_id: destination_window_id,
+                        pane_id,
+                    },
+                );
             }
             self.pending_apps.push(detached_app);
         }
@@ -1947,8 +1972,12 @@ impl NativeWindowManager {
             .into_iter()
             .filter_map(|location| self.app_at_location(location).map(|app| app.app_window_id))
             .collect::<Vec<_>>();
+        let last_window_id = window_ids.iter().max_by_key(|id| id.get()).copied();
         for location in self.all_app_locations() {
             if let Some(app) = self.app_at_location_mut(location) {
+                if let Some(id) = last_window_id {
+                    app.app_shell.reserve_window_ids_through(id);
+                }
                 app.tab_transfer_targets = window_ids
                     .iter()
                     .copied()
@@ -2042,10 +2071,7 @@ impl NativeWindowManager {
             if let Some(bell_count) = source.pane_bell_counts.remove(pane_id) {
                 moved_bells.insert(*pane_id, bell_count);
             }
-            moved_ssh_auxiliary.insert(
-                *pane_id,
-                source.take_ssh_pane_auxiliary_state(*pane_id),
-            );
+            moved_ssh_auxiliary.insert(*pane_id, source.take_ssh_pane_auxiliary_state(*pane_id));
         }
 
         let detached = match if source_transfers_final_tab {
@@ -2219,11 +2245,7 @@ impl NativeWindowManager {
         if !self.deferred_config_pending || self.deferred_config_receiver.is_some() {
             return;
         }
-        let Some(app) = self
-            .windows
-            .values()
-            .find(|app| app.rendered_frames > 0)
-        else {
+        let Some(app) = self.windows.values().find(|app| app.rendered_frames > 0) else {
             return;
         };
         if app.is_benchmark_startup() {
@@ -2271,8 +2293,7 @@ impl NativeWindowManager {
                 if let Some(event_proxy) = event_proxy {
                     let _ = event_proxy.send_event(WindowUserEvent::DeferredConfigReady);
                 }
-            })
-        {
+            }) {
             Ok(worker) => {
                 self.deferred_config_receiver = Some(receiver);
                 self.deferred_config_thread = Some(worker);
@@ -2340,7 +2361,6 @@ impl NativeWindowManager {
     }
 
     fn finish_deferred_startup_after_config(&mut self) {
-
         // The bootstrap frame is intentionally independent from the full
         // configuration.  Local PTYs must not observe the default projection
         // and then get resized/reconfigured underneath them; start them only
@@ -2348,15 +2368,11 @@ impl NativeWindowManager {
         // panes are the exception: their native transport is allowed to run
         // in parallel with configuration and is already marked as started by
         // the first CPU frame.
-        for app in self
-            .windows
-            .values_mut()
-            .filter(|app| {
-                app.rendered_frames > 0
-                    && !app.is_benchmark_startup()
-                    && !app.suppresses_transport_start()
-            })
-        {
+        for app in self.windows.values_mut().filter(|app| {
+            app.rendered_frames > 0
+                && !app.is_benchmark_startup()
+                && !app.suppresses_transport_start()
+        }) {
             if app.transport_start_requested {
                 continue;
             }
@@ -2368,10 +2384,7 @@ impl NativeWindowManager {
         // Diagnostics own a hermetic, one-shot configuration lifecycle.  A
         // filesystem watcher would make the measured process depend on ambient
         // user state and would outlive the bounded scenario contract.
-        if self
-            .windows
-            .values()
-            .any(|app| app.has_diagnostic_gui())
+        if self.windows.values().any(|app| app.has_diagnostic_gui())
             || self
                 .startup_app
                 .as_ref()
@@ -2464,11 +2477,7 @@ impl NativeWindowManager {
         let mut visited = HashSet::new();
         let mut saw_route = false;
         while visited.insert(routed_identity) {
-            let Some(next) = self
-                .pane_event_routes
-                .get(&routed_identity)
-                .copied()
-            else {
+            let Some(next) = self.pane_event_routes.get(&routed_identity).copied() else {
                 break;
             };
             saw_route = true;
@@ -2585,6 +2594,8 @@ impl NativeWindowManager {
     fn finalize_app_close_at_location(&mut self, location: ManagedWindowAppLocation) -> Option<()> {
         let (app_window_id, quit_when_all_windows_are_closed, snapshot) = {
             let app = self.app_at_location_mut(location)?;
+            app.save_native_window_geometry();
+            app.flush_native_window_geometry();
             app.shutdown_gpu_for_window_close();
             app.stop_active_runtime();
             if let Some(mut worker) = app.runtime.take_worker() {
@@ -2617,6 +2628,7 @@ impl NativeWindowManager {
         self.retain_closed_window_metrics(snapshot);
         self.retired_apps.push(app);
         self.remove_pane_event_routes_for_window(app_window_id);
+        self.save_window_session(None);
         Some(())
     }
 
@@ -2626,7 +2638,9 @@ impl NativeWindowManager {
 
     #[cfg(feature = "ssh")]
     fn redraw_after_ssh_event(app: &NativeWindowApp) {
-        if let Some(window) = &app.window { window.request_redraw(); }
+        if let Some(window) = &app.window {
+            window.request_redraw();
+        }
     }
 
     fn dispatch_user_event_to_app(
@@ -2648,6 +2662,11 @@ impl NativeWindowManager {
                     true
                 }
             },
+            #[cfg(target_os = "macos")]
+            WindowUserEvent::DisplayRefresh { generation, target, .. } => {
+                app.handle_display_refresh(generation, target);
+                false
+            }
             WindowUserEvent::DeferredGpuInitialized {
                 generation,
                 outcome,
@@ -2720,9 +2739,7 @@ impl NativeWindowManager {
             }
             #[cfg(feature = "ssh")]
             WindowUserEvent::SecretPrompt {
-                prompt,
-                response,
-                ..
+                prompt, response, ..
             } => {
                 let (pane_id, _) = pane_identity.expect("secret prompt carries a pane identity");
                 app.handle_secret_prompt(pane_id, prompt, response);
@@ -2734,6 +2751,10 @@ impl NativeWindowManager {
 
     fn dispatch_user_event_to_owner(&mut self, event: WindowUserEvent) -> Option<bool> {
         let (location, pane_identity) = match &event {
+            #[cfg(target_os = "macos")]
+            WindowUserEvent::DisplayRefresh { window_id, .. } => {
+                (self.owned_app_location_for_window(*window_id)?, None)
+            }
             WindowUserEvent::RuntimeWakeWindow { window_id }
             | WindowUserEvent::DeferredGpuInitialized { window_id, .. } => {
                 (self.owned_app_location_for_window(*window_id)?, None)
@@ -2761,8 +2782,8 @@ impl NativeWindowManager {
             self.finalize_app_close_at_location(location)
                 .expect("event owner remains manager-owned until final removal");
         } else {
-            let owner_still_has_pane = pane_identity
-                .is_none_or(|(pane_id, _)| Self::app_owns_pane(&app, pane_id));
+            let owner_still_has_pane =
+                pane_identity.is_none_or(|(pane_id, _)| Self::app_owns_pane(&app, pane_id));
             self.restore_app_at_location(location, app);
             if event_is_exit && !owner_still_has_pane {
                 let (pane_id, _) = pane_identity.expect("pane exit carries a pane identity");
@@ -2872,6 +2893,7 @@ impl NativeWindowManager {
     }
 
     fn quit_application_from_app(&mut self, mut app: Box<NativeWindowApp>) {
+        self.save_window_session(Some(&app));
         app.shutdown_gpu_for_window_close();
         for window in self.windows.values_mut() {
             window.shutdown_gpu_for_window_close();
@@ -3145,10 +3167,7 @@ impl fmt::Debug for DeferredGpuInitialization {
     }
 }
 
-fn spawn_deferred_gpu_task(
-    name: String,
-    task: impl FnOnce() + Send + 'static,
-) -> io::Result<()> {
+fn spawn_deferred_gpu_task(name: String, task: impl FnOnce() + Send + 'static) -> io::Result<()> {
     thread::Builder::new().name(name).spawn(task).map(drop)
 }
 
@@ -3167,6 +3186,12 @@ pub(crate) enum WindowUserEvent {
     },
     RuntimeWakeWindow {
         window_id: rterm_core::WindowId,
+    },
+    #[cfg(target_os = "macos")]
+    DisplayRefresh {
+        window_id: rterm_core::WindowId,
+        generation: u64,
+        target: f64,
     },
     DeferredGpuInitialized {
         window_id: rterm_core::WindowId,
@@ -3238,6 +3263,8 @@ impl WindowUserEvent {
             | Self::MoveTabToWindow { .. }
             | Self::RuntimeWakeWindow { .. }
             | Self::DeferredGpuInitialized { .. } => None,
+            #[cfg(target_os = "macos")]
+            Self::DisplayRefresh { .. } => None,
             Self::Output {
                 window_id, pane_id, ..
             }
@@ -3252,8 +3279,7 @@ impl WindowUserEvent {
             }
             | Self::WriteError {
                 window_id, pane_id, ..
-            }
-            => Some((*window_id, *pane_id)),
+            } => Some((*window_id, *pane_id)),
             #[cfg(feature = "ssh")]
             Self::SshState {
                 window_id, pane_id, ..
@@ -3276,6 +3302,8 @@ impl WindowUserEvent {
             | Self::MoveTabToWindow { .. }
             | Self::RuntimeWakeWindow { .. }
             | Self::DeferredGpuInitialized { .. } => None,
+            #[cfg(target_os = "macos")]
+            Self::DisplayRefresh { .. } => None,
             Self::Output {
                 runtime_generation, ..
             }
@@ -3290,8 +3318,7 @@ impl WindowUserEvent {
             }
             | Self::WriteError {
                 runtime_generation, ..
-            }
-            => Some(*runtime_generation),
+            } => Some(*runtime_generation),
             #[cfg(feature = "ssh")]
             Self::SshState {
                 runtime_generation, ..
@@ -3326,9 +3353,7 @@ fn native_window_chrome_policy_for_platform(
 }
 
 #[cfg(target_os = "windows")]
-fn native_window_chrome_policy(
-    decorations: NativeWindowDecorations,
-) -> NativeWindowChromePolicy {
+fn native_window_chrome_policy(decorations: NativeWindowDecorations) -> NativeWindowChromePolicy {
     native_window_chrome_policy_for_platform(std::env::consts::OS, decorations)
 }
 
@@ -3344,9 +3369,8 @@ fn native_macos_window_chrome_policy_for_platform(
     platform: &str,
     decorations: NativeWindowDecorations,
 ) -> NativeMacosWindowChromePolicy {
-    let unified_titlebar = platform == "macos"
-        && decorations.title
-        && decorations.integrated_buttons;
+    let unified_titlebar =
+        platform == "macos" && decorations.title && decorations.integrated_buttons;
     let has_shadow = if decorations.macos_force_disable_shadow {
         false
     } else {
@@ -4082,6 +4106,7 @@ struct PaneSeparator {
 struct PaneRenderLayout {
     panes: Vec<PaneRenderRect>,
     separators: Vec<PaneSeparator>,
+    desktop_headers: bool,
 }
 
 struct TabBadgeContext<'a> {
@@ -4234,7 +4259,10 @@ const fn presentation_owner_after_gpu_frame(
 ) -> PresentationOwner {
     if matches!(
         (current, status),
-        (PresentationOwner::GpuInitializing, GpuFrameStatus::Presented)
+        (
+            PresentationOwner::GpuInitializing,
+            GpuFrameStatus::Presented
+        )
     ) {
         PresentationOwner::GpuActive
     } else {
@@ -4521,8 +4549,8 @@ struct WindowMetrics {
 
 impl WindowMetrics {
     fn new() -> Self {
-        let pty_linkage_enabled =
-            std::env::var_os("RTERM_TEST_PTY_LINKAGE").as_deref() == Some(std::ffi::OsStr::new("1"));
+        let pty_linkage_enabled = std::env::var_os("RTERM_TEST_PTY_LINKAGE").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
         Self {
             spawn_started_at: Instant::now(),
             startup_trace: StartupTrace::new(),
@@ -4586,7 +4614,8 @@ impl WindowMetrics {
 
     fn record_first_present(&mut self, renderer: RendererKind) -> bool {
         self.startup_trace.mark_renderer(renderer);
-        self.startup_trace.mark_first_present_to(&mut io::stderr())
+        self.startup_trace
+            .mark_first_present_to(&mut io::stderr())
             .unwrap_or(false)
     }
 
@@ -4663,8 +4692,9 @@ impl WindowMetrics {
         if !self.pty_linkage_enabled {
             return;
         }
-        self.terminal_snapshot_content_digest =
-            Some(rterm_render_core::terminal_snapshot_content_digest(snapshot));
+        self.terminal_snapshot_content_digest = Some(
+            rterm_render_core::terminal_snapshot_content_digest(snapshot),
+        );
         let Some(payload) = self.pty_linkage_payload.as_deref() else {
             self.terminal_linkage_nonce_found = false;
             return;
@@ -4989,8 +5019,7 @@ fn content_axis_pixels_from_window_pixels(
     // content + content*(left+right)/100 = remaining directly instead of
     // iterating, which can oscillate for large percentages.
     let denominator = 100_u64.saturating_add(percent);
-    u32::try_from(u64::from(remaining).saturating_mul(100) / denominator)
-        .unwrap_or(u32::MAX)
+    u32::try_from(u64::from(remaining).saturating_mul(100) / denominator).unwrap_or(u32::MAX)
 }
 
 fn terminal_size_from_window_pixels_with_padding(
@@ -5000,6 +5029,7 @@ fn terminal_size_from_window_pixels_with_padding(
     cell_height: u32,
     padding: NativeWindowPadding,
     dpi: u32,
+    reserved_rows: u16,
 ) -> TerminalSize {
     let cell_width = cell_width.max(1);
     let cell_height = cell_height.max(1);
@@ -5013,7 +5043,7 @@ fn terminal_size_from_window_pixels_with_padding(
     );
     let content_height = content_axis_pixels_from_window_pixels(
         height,
-        u32::from(TAB_BAR_ROWS).saturating_mul(cell_height),
+        u32::from(reserved_rows).saturating_mul(cell_height),
         cell_height,
         padding.top,
         padding.bottom,
@@ -5048,7 +5078,9 @@ fn current_process_private_bytes() -> u64 {
     };
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-    system.process(pid).map_or(0, sysinfo::Process::virtual_memory)
+    system
+        .process(pid)
+        .map_or(0, sysinfo::Process::virtual_memory)
 }
 
 const fn renderer_metric_name(value: Option<RendererKind>) -> &'static str {

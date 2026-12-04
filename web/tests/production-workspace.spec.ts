@@ -83,7 +83,7 @@ test.afterAll(async () => {
   });
 });
 
-test('production desktop workspace renders a real three-pane PTY layout', async ({ page }) => {
+test('production desktop workspace renders a real three-pane PTY layout', async ({ page }, testInfo) => {
   await installLoopbackOnlyNetworkPolicy(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   const response = await page.goto(bootstrapUrl);
@@ -92,10 +92,27 @@ test('production desktop workspace renders a real three-pane PTY layout', async 
   expect(await page.evaluate(() => typeof (window as Window & { __RTERM_FUNCTIONAL_SNAPSHOT__?: unknown }).__RTERM_FUNCTIONAL_SNAPSHOT__)).toBe(
     'undefined',
   );
-  await expect(page.locator('.session-tab-label')).toHaveText(/Local terminal · \S+/);
+  await expect(page.locator('.session-tab-label')).toHaveText('Local terminal');
+  await expect(page.locator('#active-session-title')).toHaveText('Local terminal');
+  await expect(page.locator('#active-session-shell')).toHaveText(/\S+\s+·\s+\S+/);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  const workspace = page.locator('.workspace-view:not([hidden])');
+  await expect(page.locator('.session-tab')).toHaveCount(1);
+  await expect(workspace).toHaveAttribute('data-pane-count', '1');
+  await expect(workspace.locator('.terminal-pane')).toHaveCount(1);
+  await expect(workspace.locator('.pane-header')).toBeHidden();
 
-  await page.locator('#split-toggle').click();
+  // The shared workspace title replaces the pane title only when it is the
+  // sole pane; splitting and closing must restore the appropriate chrome.
+  await page.locator('[data-split-action="right"]').click();
+  await expect(workspace).toHaveAttribute('data-pane-count', '2');
+  await expect(workspace.locator('.pane-header:visible')).toHaveCount(2);
+  await workspace.locator('.terminal-pane[data-active="true"] .pane-close').click();
+  await expect(workspace).toHaveAttribute('data-pane-count', '1');
+  await expect(workspace.locator('.pane-header')).toBeHidden();
+
   await page.locator('[data-split-action="three"]').click();
+  await expect(workspace).toHaveAttribute('data-pane-count', '3');
   await expect(page.locator('.terminal-pane')).toHaveCount(3);
   await expect(page.locator('.split-divider')).toHaveCount(2);
 
@@ -129,10 +146,10 @@ test('production desktop workspace renders a real three-pane PTY layout', async 
   await page.locator('#settings-renderer').selectOption('cpu');
   await page.locator('#settings-scrollback').selectOption('5000');
   await expect(page.locator('#renderer-mode')).toHaveText('CPU');
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'midnight');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await page.locator('#settings-toggle').click();
 
   await page.screenshot({
-    path: '../evidence/workspace-console-2026-10-18/web-workspace-production-3pane.png',
+    path: testInfo.outputPath('web-workspace-production-3pane.png'),
   });
 });

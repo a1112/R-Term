@@ -1,6 +1,6 @@
 # WezTerm Parity Gap Tracker
 
-## Current Production-Parity Snapshot (2026-08-02)
+## Production-Parity Snapshot (2026-08-02)
 
 Tasks 1–25 of the production-parity foundation are committed through
 `5744013e`; Task 26 local verification, documentation, static checks, and
@@ -8,11 +8,13 @@ independent reviews are complete in this documentation change. Detailed
 requirement, test, metric, and workflow evidence is recorded in
 [Production Parity Verification](../production-parity-verification.md) and the
 [implementation plan](../plans/2026-07-28-production-parity-implementation.md).
+The following table records the 2026-08-02 baseline. For the current entry
+points, see [native packaging](../release-console.md).
 
 | Evidence scope | Status | Boundary |
 | --- | --- | --- |
 | Windows x64 local workspace, focused SSH/PTY/native-window checks, and local package smoke | verified locally on Windows x64 | This does not establish runtime behavior on another OS or architecture. |
-| Linux x64, macOS ARM64, Windows ARM64, Linux ARM64, and macOS x64 native jobs | defined in hosted workflow but not run in this local session | Commits `74f78bab` and `f02acff6` guard the native and release Linux `openssh-server` installs, but the independent real `sshd` and package paths were not run on the Windows host and have no linked hosted result. |
+| Linux x64, macOS ARM64, Windows ARM64, Linux ARM64, and macOS x64 native jobs | recorded in archived workflow templates | The independent Linux `sshd` and package paths have no linked hosted result at the historical baseline. [Release template](../trial/legacy-workflows/release.yml) |
 | Protected performance, signing, notarization, SBOM, provenance/attestation, and publication | requires protected/self-hosted environment | No protected artifact or certification result was produced in this local session. |
 | Hardware IME, GPU-vendor/software-adapter, RDP, and multi-DPI/HiDPI/Retina certification | not yet evidenced | Deterministic hosted workflow definitions are not hardware certification. |
 

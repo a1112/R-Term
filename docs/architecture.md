@@ -14,14 +14,18 @@ a 100% WezTerm parity claim.
 
 At source commit `83ade73a` on 2026-08-02, the Rust 1.89 workspace gates and
 focused native GUI, real PTY, SSH/OpenSSH, and unpacked-package checks are
-**verified locally on Windows x64**. The six-target native matrices are
-**defined in hosted workflow but not run in this local session**. The
-fixed-runner performance, signing/notarization/attestation, and hardware
-certification work do not share one evidence state: release-integrity work
-**requires protected/self-hosted environment**, while hardware/IME/RDP/DPI
-certification is **not yet evidenced** and still needs a protected hardware
-environment and result workflow. The other five native targets and complete
-WezTerm compatibility are also **not yet evidenced**.
+**verified locally on Windows x64**. The archived Release template has six
+package targets. The archived CI and nightly templates split the historical
+native E2E matrix into three targets each. The active independence workflow
+runs Rust checks on three operating systems and a separate Web job. See the
+[active workflow](../.github/workflows/windows.yml), [Release template](trial/legacy-workflows/release.yml),
+[CI template](trial/legacy-workflows/ci.yml) and [nightly template](trial/legacy-workflows/nightly.yml).
+
+Fixed-runner performance, signing, notarization and attestation **require a
+protected/self-hosted environment**. Hardware, IME, RDP and DPI certification
+still needs hardware and recorded runtime results. The other five native
+targets and complete WezTerm compatibility are **not yet evidenced** in the
+historical record.
 
 Commit `74f78bab` adds the guarded Linux `openssh-server` dependency required by
 the isolated real-`sshd` contract. That workflow change passed local static and

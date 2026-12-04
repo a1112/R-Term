@@ -87,7 +87,7 @@ test.afterAll(async () => {
   });
 });
 
-test('redeems the bootstrap ticket and opens a real PTY session', async ({ page, request, browserName }) => {
+test('redeems the bootstrap ticket and opens a real PTY session', async ({ page, request, browserName }, testInfo) => {
   await installLoopbackOnlyNetworkPolicy(page);
   await page.setViewportSize({ width: 960, height: 620 });
   const response = await page.goto(bootstrapUrl);
@@ -145,8 +145,32 @@ test('redeems the bootstrap ticket and opens a real PTY session', async ({ page,
   await expect
     .poll(async () => (await snapshot(page)).terminalText, { timeout: 15_000 })
     .toContain('web-second-session-probe');
+  const composer = page.locator('#command-input');
+  await composer.fill('printf "COMPOSER_%s_OK\\n" 42');
+  await page.locator('#command-run').click();
+  await expect
+    .poll(async () => (await snapshot(page)).terminalText, { timeout: 15_000 })
+    .toContain('COMPOSER_42_OK');
+  await expect(composer).toHaveValue('');
+  await expect(page.locator('#session-tabs')).toHaveAttribute('aria-orientation', 'vertical');
+  await page.locator('.session-tab').first().focus();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('.session-tab').nth(1)).toBeFocused();
+  await expect.poll(async () => (await snapshot(page)).activeSessionId).toBe(secondSession.activeSessionId);
+  await page.keyboard.press('Home');
+  await expect(page.locator('.session-tab').first()).toBeFocused();
+  await expect.poll(async () => (await snapshot(page)).activeSessionId).toBe(firstSession.activeSessionId);
+  await page.setViewportSize({ width: 540, height: 620 });
+  await expect(page.locator('#session-tabs')).toHaveAttribute('aria-orientation', 'horizontal');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('.session-tab').nth(1)).toBeFocused();
+  await expect.poll(async () => (await snapshot(page)).activeSessionId).toBe(secondSession.activeSessionId);
+  await page.keyboard.press('Home');
+  await page.keyboard.press('End');
+  await expect(page.locator('.session-tab').nth(1)).toBeFocused();
+  await page.setViewportSize({ width: 960, height: 620 });
   await page.screenshot({
-    path: process.env.RTERM_TITLEBAR_SCREENSHOT ?? '../evidence/ui-2026-10-18/web-titlebar.png',
+    path: process.env.RTERM_TITLEBAR_SCREENSHOT ?? testInfo.outputPath('web-titlebar.png'),
   });
 
   await page.locator('.session-tab').first().click();
@@ -156,6 +180,7 @@ test('redeems the bootstrap ticket and opens a real PTY session', async ({ page,
   await expect
     .poll(async () => (await snapshot(page)).terminalText, { timeout: 5_000 })
     .toContain('web-clipboard-probe');
+  expect((await snapshot(page)).terminalText).not.toContain('COMPOSER_42_OK');
   await page.locator('.session-tab').nth(1).locator('.session-tab-close').click();
   await expect(page.locator('.session-tab')).toHaveCount(1);
   expect((await snapshot(page)).sessionCount).toBe(1);
@@ -170,13 +195,16 @@ test('redeems the bootstrap ticket and opens a real PTY session', async ({ page,
   await page.keyboard.type('exit');
   await page.keyboard.press('Enter');
   await expect(page.locator('#connection-status')).toContainText('Exited');
+  await composer.fill('echo should-not-run');
+  await page.locator('#command-run').click();
+  await expect(page.locator('#workspace-notice')).toHaveText('Unable to run command: terminal is disconnected or busy');
+  await expect(composer).toHaveValue('echo should-not-run');
   await page.locator('#restart').click();
   await expect(page.locator('#connection-status')).toHaveText('Connected');
   expect((await snapshot(page)).connectionState).toBe('open');
 
   // Exercise the real split tree. Each pane must own its PTY and retain only
   // its own output when focus moves between the three panes.
-  await page.locator('#split-toggle').click();
   await page.locator('[data-split-action="three"]').click();
   await expect(page.locator('.terminal-pane')).toHaveCount(3);
   await expect(page.locator('.split-divider')).toHaveCount(2);
@@ -220,7 +248,7 @@ test('redeems the bootstrap ticket and opens a real PTY session', async ({ page,
   expect(searchSnapshot.selection?.start.x).toBe(3);
   expect(searchSnapshot.selection?.end.x).toBe(21);
   await page.screenshot({
-    path: '../evidence/workspace-console-2026-10-18/web-search.png',
+    path: testInfo.outputPath('web-search.png'),
   });
 
   // New output invalidates the cached match coordinates without rescanning
@@ -277,7 +305,7 @@ test('redeems the bootstrap ticket and opens a real PTY session', async ({ page,
   expect(storedSettings).toContain('"renderer":"cpu"');
   await page.locator('#settings-theme').selectOption('midnight');
   await page.screenshot({
-    path: '../evidence/workspace-console-2026-10-18/web-settings.png',
+    path: testInfo.outputPath('web-settings.png'),
   });
   await page.locator('#settings-toggle').click();
 
@@ -303,16 +331,25 @@ test('redeems the bootstrap ticket and opens a real PTY session', async ({ page,
     .not.toEqual(beforeDividerWidths);
 
   await page.screenshot({
-    path: '../evidence/workspace-console-2026-10-18/web-workspace-3pane.png',
+    path: testInfo.outputPath('web-workspace-3pane.png'),
   });
 
   // Closing a pane disposes its socket and leaves the other two sessions live.
   const activePaneElement = page.locator('.terminal-pane[data-active="true"]');
-  await activePaneElement.locator('.pane-more').click();
-  await activePaneElement.locator('.pane-menu [data-pane-action="close"]').click();
+  await activePaneElement.locator('.pane-close').click();
   await expect(page.locator('.terminal-pane')).toHaveCount(2);
   expect((await snapshot(page)).sessionCount).toBe(2);
   await page.screenshot({
-    path: process.env.RTERM_TITLEBAR_SCREENSHOT ?? '../evidence/workspace-console-2026-10-18/web-workspace-2pane-after-close.png',
+    path: testInfo.outputPath('web-workspace-2pane-after-close.png'),
   });
+
+  const horizontalBefore = await page.locator('.split-node[data-direction="horizontal"]').count();
+  await page.locator('[data-split-action="right"]').click();
+  await expect(page.locator('.terminal-pane')).toHaveCount(3);
+  await expect(page.locator('.split-node[data-direction="horizontal"]')).toHaveCount(horizontalBefore + 1);
+  const verticalBefore = await page.locator('.split-node[data-direction="vertical"]').count();
+  await page.locator('[data-split-action="down"]').click();
+  await expect(page.locator('.terminal-pane')).toHaveCount(4);
+  await expect(page.locator('.split-node[data-direction="vertical"]')).toHaveCount(verticalBefore + 1);
+  await expect(page.locator('#connection-status')).toHaveText('Connected');
 });

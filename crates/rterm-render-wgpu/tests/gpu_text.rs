@@ -99,6 +99,25 @@ fn structured_terminal_digest_preserves_order_spaces_and_cell_positions() {
     );
 }
 
+#[test]
+fn gpu_block_only_rows_paint_truecolor_cell_halves_without_gaps() {
+    let _gpu = gpu_test_guard();
+    let paint = PixelRenderer::new().text_paint_config();
+    let snapshot = snapshot("\x1b[38;2;190;60;84m▀\x1b[38;2;35;210;138m▄", 2);
+    let geometry = RenderGeometry::new(16, 9, 8, 9);
+    let pixels = render_gpu_text(&snapshot, &paint, geometry);
+    let color = |column: usize, row: usize| {
+        let start = (row * 16 + column) * 4;
+        &pixels[start..start + 4]
+    };
+    assert_eq!(color(7, 0), &[190, 60, 84, 255]);
+    assert_eq!(color(7, 4), &[190, 60, 84, 255]);
+    assert_eq!(color(7, 5), &paint.default_background);
+    assert_eq!(color(8, 4), &paint.default_background);
+    assert_eq!(color(8, 5), &[35, 210, 138, 255]);
+    assert_eq!(color(15, 8), &[35, 210, 138, 255]);
+}
+
 fn multiline_snapshot(text: &str, columns: u16, rows: u16) -> TerminalRenderSnapshot {
     let mut terminal = Terminal::new(TerminalSize::new(columns, rows));
     terminal.feed(b"\x1b[?25l");

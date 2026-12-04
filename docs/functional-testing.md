@@ -39,8 +39,9 @@ one-time token permits only `hello`, `snapshot`, and `subscribe`. The channel is
 read-only and excludes credentials and environment data. Keyboard, pointer,
 clipboard, PTY, SSH, and WebSocket input still enters through real platform APIs.
 
-Production builds do not enable the feature. CI checks the Cargo feature tree,
-binary protocol markers, and a startup probe for native, Web, and Tauri artifacts.
+The functional observer is opt-in for test builds. The isolation checker
+inspects the Cargo feature tree, binary protocol markers, and a startup probe
+for native, Web, and Tauri artifacts.
 
 Every functional child receives a loopback-only network environment, browser
 contexts abort non-loopback requests, and `check-functional-hermeticity.py` rejects
@@ -55,19 +56,19 @@ paths additionally capture the whole window and compositor diagnostics. Clipboar
 contents are restored by RAII cleanup. Final checkpoints require owned children,
 workers, readers, listeners, ports, and temporary endpoints to be gone.
 
-`.github/workflows/functional.yml` runs fixed shards for CLI/transport on three
-platforms; native Windows, X11, nested Weston/Wayland, and hosted macOS; three
-Playwright engines; Tauri; and unsigned production packages. Every job has an
-18-minute hard timeout. PR aggregation enforces the exact hosted matrix. Manual
-dispatch additionally runs authorized self-hosted macOS input jobs and enforces the
-full matrix. Both aggregates reject orphaned or declarations-only behavior coverage.
+The active [independence workflow](../.github/workflows/windows.yml) runs Rust
+and native-window checks on Windows, macOS and Linux, plus Web lint, tests and
+build on Linux. The [archived functional workflow](trial/legacy-workflows/functional.yml)
+records the additional CLI, transport, Wayland, browser, Tauri, unsigned-package
+and self-hosted macOS jobs. Its matrices and local scenario runner remain
+available as acceptance targets.
 
 ## Adding a behavior
 
 1. Add a stable `BHV-*` row to `behaviors.toml`.
 2. Add an actual scenario action/checkpoint or a precise libtest/Playwright mapping.
-3. For a scenario, add it to every approved target in `matrix.toml` and to the
-   corresponding workflow job.
+3. For a scenario, add it to every approved target in `matrix.toml` and update
+   the matching job definition when maintaining a hosted matrix.
 4. Run the functional crate tests, both Python CI test modules, the hermeticity
    checker, and suite validation.
 5. Do not add sleeps, arbitrary script fields, semantic retries, external network

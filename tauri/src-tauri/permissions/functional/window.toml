@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-terminal-window-management"
+description = "Allows the R-Term desktop UI to manage terminal windows and exchange window layouts."
+commands.allow = ["create_terminal_window", "list_terminal_windows", "focus_terminal_window", "load_terminal_layout", "save_terminal_layout"]

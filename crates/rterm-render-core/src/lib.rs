@@ -205,9 +205,26 @@ pub const KITTY_NON_DEFAULT_BACKGROUND_Z_CUTOFF: i32 = i32::MIN / 2;
 pub struct RenderRowSnapshot {
     row: u16,
     cells: Arc<[RenderCell]>,
+    has_regular_text_blink: bool,
+    has_rapid_text_blink: bool,
 }
 
 impl RenderRowSnapshot {
+    fn new(row: u16, cells: Vec<RenderCell>) -> Self {
+        let mut has_regular_text_blink = false;
+        let mut has_rapid_text_blink = false;
+        for cell in &cells {
+            has_regular_text_blink |= cell.blink && !cell.rapid_blink;
+            has_rapid_text_blink |= cell.blink && cell.rapid_blink;
+        }
+        Self {
+            row,
+            cells: cells.into(),
+            has_regular_text_blink,
+            has_rapid_text_blink,
+        }
+    }
+
     #[must_use]
     pub const fn row(&self) -> u16 {
         self.row
@@ -691,6 +708,8 @@ impl TerminalRenderSnapshot {
         let cursor = render_cursor_from_terminal(terminal, offset);
 
         let mut cells = Vec::new();
+        let mut interner = RenderCellInterner::default();
+        let screen_reverse = terminal.screen_reverse_video();
         for viewport_row in 0..size.rows {
             let source_row = first_source_row + usize::from(viewport_row);
             if let Some(line) = scrollback.get(source_row) {
@@ -699,7 +718,8 @@ impl TerminalRenderSnapshot {
                     viewport_row,
                     line.cells(),
                     size.columns,
-                    terminal.screen_reverse_video(),
+                    screen_reverse,
+                    &mut interner,
                 );
             } else {
                 let grid_row = source_row - scrollback.len();
@@ -709,12 +729,11 @@ impl TerminalRenderSnapshot {
                     viewport_row,
                     grid_row,
                     size.columns,
-                    terminal.screen_reverse_video(),
+                    screen_reverse,
+                    &mut interner,
                 );
             }
         }
-
-        intern_render_cells(&mut cells);
 
         let (
             mut inline_images,
@@ -743,6 +762,7 @@ impl TerminalRenderSnapshot {
     fn from_grid_with_cursor(grid: &TerminalGrid, cursor: Option<RenderCursor>) -> Self {
         let size = grid.size();
         let mut cells = Vec::new();
+        let mut interner = RenderCellInterner::default();
 
         for row in 0..size.rows {
             for column in 0..size.columns {
@@ -754,11 +774,9 @@ impl TerminalRenderSnapshot {
                     continue;
                 }
 
-                cells.push(render_cell_from_terminal(row, column, cell, false));
+                cells.push(interner.render_cell(row, column, cell, false));
             }
         }
-
-        intern_render_cells(&mut cells);
 
         Self {
             rows: rows_from_cells(cells, size.rows),
@@ -875,6 +893,22 @@ impl TerminalRenderSnapshot {
         self.rows.iter().flat_map(|row| row.cells.iter())
     }
 
+    /// Check for the selected text blink types using the immutable row summaries.
+    #[must_use]
+    pub fn has_text_blink(&self, regular: bool, rapid: bool) -> bool {
+        self.rows.iter().any(|row| {
+            (regular && row.has_regular_text_blink) || (rapid && row.has_rapid_text_blink)
+        })
+    }
+
+    /// Cells of one snapshot row, in column order.
+    #[must_use]
+    pub fn row_cells(&self, row: u16) -> &[RenderCell] {
+        self.rows
+            .get(usize::from(row))
+            .map_or(&[], |entry| entry.cells())
+    }
+
     fn flattened_cells(&self) -> Vec<RenderCell> {
         self.iter_cells().cloned().collect()
     }
@@ -895,15 +929,19 @@ impl TerminalRenderSnapshot {
         row: u16,
         columns: u16,
     ) -> Vec<rterm_fonts::TerminalCluster> {
-        let mut by_column = self
-            .iter_cells()
-            .filter(|cell| cell.row == row)
-            .map(|cell| (cell.column, cell))
-            .collect::<HashMap<_, _>>();
-        let mut clusters = Vec::new();
+        let mut cells = self.row_cells(row).iter().peekable();
+        let mut clusters = Vec::with_capacity(usize::from(columns));
         let mut column = 0_u16;
         while column < columns {
-            match by_column.remove(&column) {
+            let mut current = None;
+            while let Some(cell) = cells.next_if(|cell| cell.column <= column) {
+                // Overlay snapshots can include duplicate positions. Match the
+                // precedence of the previous column map by keeping the last.
+                if cell.column == column {
+                    current = Some(cell);
+                }
+            }
+            match current {
                 Some(cell) if cell.continuation => {
                     clusters.push(rterm_fonts::TerminalCluster::new(
                         " ",
@@ -1035,6 +1073,27 @@ impl TerminalRenderSnapshot {
         rows: u16,
         columns: u16,
     ) -> Self {
+        // The one-pane workspace uses the source grid as-is. Preserve shared
+        // row storage in that case instead of cloning and re-interning every cell.
+        if origin_row == 0
+            && origin_column == 0
+            && usize::from(rows) == self.rows.len()
+            && self.inline_images.is_empty()
+            && self.inline_image_fragments.is_empty()
+            && self.inline_image_parent_origins.is_empty()
+            && self.empty_inline_image_attachment_parents.is_empty()
+            && self.inline_image_attachment_viewport_offsets.is_empty()
+            && self.inline_image_attachment_viewport_clips.is_empty()
+            && self
+                .cursor
+                .is_none_or(|cursor| cursor.row < rows && cursor.column < columns)
+            && self
+                .rows
+                .iter()
+                .all(|row| row.cells.last().is_none_or(|cell| cell.column < columns))
+        {
+            return self;
+        }
         let mut cells = self.flattened_cells();
         cells.retain(|cell| cell.row < rows && cell.column < columns);
         let old_inline_images = std::mem::take(&mut self.inline_images);
@@ -1204,10 +1263,7 @@ impl TerminalRenderSnapshot {
             row_cells.extend(overlay);
             row_cells.sort_by_key(|cell| cell.column);
             intern_render_cells(&mut row_cells);
-            self.rows[usize::from(row)] = Arc::new(RenderRowSnapshot {
-                row,
-                cells: row_cells.into(),
-            });
+            self.rows[usize::from(row)] = Arc::new(RenderRowSnapshot::new(row, row_cells));
         }
         self.compatibility_cells = OnceLock::new();
         self
@@ -1317,6 +1373,7 @@ impl TerminalRenderSnapshot {
             let row = u16::try_from(self.rows.len()).unwrap_or(u16::MAX);
             self.rows.push(empty_render_row(row));
         }
+        let mut dirty_rows = vec![false; usize::from(size.rows)];
         for region in damage.iter().copied().filter(|region| !region.is_empty()) {
             let start_row = region.y.min(size.rows);
             let end_row = region.y.saturating_add(region.height).min(size.rows);
@@ -1326,26 +1383,23 @@ impl TerminalRenderSnapshot {
                 continue;
             }
 
-            for row in start_row..end_row {
-                let mut row_cells = Vec::new();
-                for column in 0..size.columns {
-                    let Some(cell) = grid.get(row, column) else {
-                        continue;
-                    };
-                    append_render_cell(
-                        &mut row_cells,
-                        row,
-                        column,
-                        cell,
-                        terminal.screen_reverse_video(),
-                    );
-                }
-                intern_render_cells(&mut row_cells);
-                self.rows[usize::from(row)] = Arc::new(RenderRowSnapshot {
-                    row,
-                    cells: row_cells.into(),
-                });
+            dirty_rows[usize::from(start_row)..usize::from(end_row)].fill(true);
+        }
+        // Disjoint column spans in a synchronized update may name the same
+        // row. Its shared render storage needs to be rebuilt only once.
+        let reverse = terminal.screen_reverse_video();
+        let mut interner = RenderCellInterner::default();
+        for (row, dirty) in (0..size.rows).zip(dirty_rows) {
+            if !dirty {
+                continue;
             }
+            let mut row_cells = Vec::new();
+            for column in 0..size.columns {
+                if let Some(cell) = grid.get(row, column) {
+                    append_render_cell(&mut row_cells, row, column, cell, reverse, &mut interner);
+                }
+            }
+            self.rows[usize::from(row)] = Arc::new(RenderRowSnapshot::new(row, row_cells));
         }
 
         self.rows.truncate(usize::from(size.rows));
@@ -1728,6 +1782,7 @@ fn append_grid_row(
     grid_row: usize,
     columns: u16,
     screen_reverse: bool,
+    interner: &mut RenderCellInterner,
 ) {
     let Ok(grid_row) = u16::try_from(grid_row) else {
         return;
@@ -1741,7 +1796,7 @@ fn append_grid_row(
         let Some(cell) = grid.get(grid_row, column) else {
             continue;
         };
-        append_render_cell(cells, viewport_row, column, cell, screen_reverse);
+        append_render_cell(cells, viewport_row, column, cell, screen_reverse, interner);
     }
 }
 
@@ -1751,12 +1806,13 @@ fn append_render_cells(
     source_cells: &[Cell],
     columns: u16,
     screen_reverse: bool,
+    interner: &mut RenderCellInterner,
 ) {
     for (column, cell) in source_cells.iter().take(usize::from(columns)).enumerate() {
         let Ok(column) = u16::try_from(column) else {
             continue;
         };
-        append_render_cell(cells, viewport_row, column, cell, screen_reverse);
+        append_render_cell(cells, viewport_row, column, cell, screen_reverse, interner);
     }
 }
 
@@ -1766,28 +1822,26 @@ fn append_render_cell(
     column: u16,
     cell: &Cell,
     screen_reverse: bool,
+    interner: &mut RenderCellInterner,
 ) {
     if !screen_reverse && !cell_has_renderable_content(cell) {
         return;
     }
 
-    cells.push(render_cell_from_terminal(row, column, cell, screen_reverse));
+    cells.push(interner.render_cell(row, column, cell, screen_reverse));
 }
 
-fn render_cell_from_terminal(
-    row: u16,
-    column: u16,
-    cell: &Cell,
-    screen_reverse: bool,
-) -> RenderCell {
-    RenderCell {
-        row,
-        column,
-        text: Arc::from(cell.text()),
-        columns: cell.columns(),
-        continuation: cell.is_continuation(),
-        ch: cell.primary_char(),
-        style: Arc::new(RenderStyle {
+// Intern as cells are converted so a repeated style or grapheme never has
+// to allocate an Arc just to be replaced during the same render update.
+#[derive(Default)]
+struct RenderCellInterner {
+    text: HashSet<Arc<str>>,
+    styles: HashMap<RenderStyle, Arc<RenderStyle>>,
+}
+
+impl RenderCellInterner {
+    fn render_cell(&mut self, row: u16, column: u16, cell: &Cell, screen_reverse: bool) -> RenderCell {
+        let style = RenderStyle {
             foreground: cell.foreground,
             background: cell.background,
             underline_color: cell.underline_color,
@@ -1804,8 +1858,32 @@ fn render_cell_from_terminal(
             overline: cell.overline,
             vertical_align: cell.vertical_align,
             inverse: cell.inverse ^ screen_reverse,
-        }),
-        hyperlink: cell.hyperlink.clone(),
+        };
+        let shared_style = match self.styles.entry(style) {
+            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let shared = Arc::new(entry.key().clone());
+                entry.insert(Arc::clone(&shared));
+                shared
+            }
+        };
+        let text = if let Some(shared) = self.text.get(cell.text()) {
+            Arc::clone(shared)
+        } else {
+            let shared: Arc<str> = Arc::from(cell.text());
+            self.text.insert(Arc::clone(&shared));
+            shared
+        };
+        RenderCell {
+            row,
+            column,
+            text,
+            columns: cell.columns(),
+            continuation: cell.is_continuation(),
+            ch: cell.primary_char(),
+            style: shared_style,
+            hyperlink: cell.hyperlink.clone(),
+        }
     }
 }
 
@@ -1854,19 +1932,16 @@ fn rows_from_cells(cells: Vec<RenderCell>, minimum_row_count: u16) -> Vec<Arc<Re
         .enumerate()
         .map(|(row, mut cells)| {
             cells.sort_by_key(|cell| cell.column);
-            Arc::new(RenderRowSnapshot {
-                row: u16::try_from(row).unwrap_or(u16::MAX),
-                cells: cells.into(),
-            })
+            Arc::new(RenderRowSnapshot::new(
+                u16::try_from(row).unwrap_or(u16::MAX),
+                cells,
+            ))
         })
         .collect()
 }
 
 fn empty_render_row(row: u16) -> Arc<RenderRowSnapshot> {
-    Arc::new(RenderRowSnapshot {
-        row,
-        cells: Arc::from([]),
-    })
+    Arc::new(RenderRowSnapshot::new(row, Vec::new()))
 }
 
 fn render_row_retained_bytes(row: &RenderRowSnapshot) -> usize {
@@ -1995,6 +2070,37 @@ fn blend_channel(foreground: u8, background: u8, alpha: u16, inverse_alpha: u16)
 #[cfg(test)]
 mod project_owned_retained_bytes_tests {
     use super::*;
+    use rterm_types::TerminalSize;
+
+    #[test]
+    fn unshifted_viewport_shares_rows_and_clipped_viewport_removes_cells() {
+        let mut terminal = Terminal::new(TerminalSize::new(4, 1));
+        terminal.feed("A中b".as_bytes());
+        let original = TerminalRenderSnapshot::from_terminal(&terminal);
+        let unshifted = original.clone().with_viewport(0, 0, 1, 4);
+        assert!(Arc::ptr_eq(&original.rows()[0], &unshifted.rows()[0]));
+        assert_eq!(unshifted.terminal_clusters_for_row(0, 4)[1].text, "中");
+        let cropped = original.with_viewport(0, 0, 1, 3);
+        assert!(cropped.row_cells(0).iter().all(|cell| cell.column < 3));
+    }
+
+    #[test]
+    fn text_blink_summary_tracks_damage_and_overlay_row_replacements() {
+        let mut terminal = Terminal::new(TerminalSize::new(4, 2));
+        terminal.feed(b"\x1b[5mA\x1b[2;1H\x1b[6mB");
+        let mut snapshot = TerminalRenderSnapshot::from_terminal(&terminal);
+        assert!(snapshot.has_text_blink(true, false));
+        assert!(snapshot.has_text_blink(false, true));
+        assert!(!snapshot.has_text_blink(false, false));
+
+        terminal.feed(b"\x1b[1;1H\x1b[0mC");
+        snapshot.update_from_terminal_damage(&terminal, &[DamageRegion::new(0, 0, 1, 1)]);
+        assert!(!snapshot.has_text_blink(true, false));
+        assert!(snapshot.has_text_blink(false, true));
+
+        snapshot = snapshot.with_overlay_cells([RenderCell::new(1, 0, "D")]);
+        assert!(!snapshot.has_text_blink(true, true));
+    }
 
     fn fixture_snapshot() -> TerminalRenderSnapshot {
         let mut cell = RenderCell::new(0, 0, "wide-owned-grapheme");
@@ -2002,10 +2108,7 @@ mod project_owned_retained_bytes_tests {
         let mut row_cells = Vec::with_capacity(3);
         row_cells.push(cell);
         let mut rows = Vec::with_capacity(4);
-        rows.push(Arc::new(RenderRowSnapshot {
-            row: 0,
-            cells: row_cells.into(),
-        }));
+        rows.push(Arc::new(RenderRowSnapshot::new(0, row_cells)));
 
         let payload: Arc<[u8]> = Arc::from(vec![7_u8; 257]);
         let image = |name: &str| RenderInlineImage {

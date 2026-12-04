@@ -12,5 +12,21 @@ rterm-domain = { path = "../rterm-domain", version = "0.1.0" }
 rterm-types = { path = "../rterm-types", version = "0.1.0" }
 rterm-runtime = { path = "../rterm-runtime", version = "0.1.0" }
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "=0.52.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.4"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+raw-window-handle = "0.6"
+
+[lints.rust]
+# Native platform adapters contain local, documented FFI exceptions.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+
+[build-dependencies]
+cc = "1"

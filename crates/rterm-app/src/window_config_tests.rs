@@ -3,6 +3,34 @@ use std::sync::Arc;
 use super::{NativeConfigSnapshot, NativeWindowApp, NativeWindowConfigPatch};
 
 #[test]
+fn explicit_default_window_dimensions_take_precedence_over_saved_size() {
+    let mut app = NativeWindowApp::new(None);
+    assert!(app.restore_native_window_size());
+
+    app.set_config_overrides(native_config_snapshot! {
+        initial_cols: Some(80),
+        initial_rows: Some(24),
+        ..NativeConfigSnapshot::default()
+    });
+    assert!(!app.restore_native_window_size());
+}
+
+#[test]
+fn window_geometry_save_waits_for_the_latest_move_or_resize() {
+    let mut app = NativeWindowApp::new(None);
+    app.schedule_native_window_geometry_save();
+    let deadline = app.startup.geometry_save_deadline.unwrap();
+    assert_eq!(
+        app.poll_native_window_geometry_save(
+            deadline.checked_sub(std::time::Duration::from_millis(1)).unwrap(),
+        ),
+        Some(deadline)
+    );
+    assert_eq!(app.poll_native_window_geometry_save(deadline), None);
+    assert_eq!(app.startup.geometry_save_deadline, None);
+}
+
+#[test]
 fn window_stores_one_shared_effective_config_and_small_runtime_patch() {
     let app = NativeWindowApp::new(Some(0));
 

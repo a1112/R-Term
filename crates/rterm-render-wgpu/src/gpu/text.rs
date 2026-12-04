@@ -232,6 +232,95 @@ impl PreparedGpuRow {
     }
 }
 
+// A row containing only block elements and spaces has no shaping or bidi
+// decisions. Draw its occupied cell fractions directly, including truecolor.
+fn prepare_block_row(
+    snapshot: &TerminalRenderSnapshot,
+    row: u16,
+    geometry: RenderGeometry,
+    paint: &TextPaintConfig,
+    cursor_foreground: Option<[u8; 4]>,
+) -> Option<PreparedGpuRow> {
+    let cells = snapshot.row_cells(row);
+    if !cells.iter().any(|cell| matches!(cell.text.as_ref(), "▀" | "▄"))
+        || cells.iter().any(|cell| {
+            cell.continuation
+                || cell.columns != 1
+                || cell.italic
+                || cell.vertical_align != rterm_terminal::VerticalAlign::Baseline
+                || !matches!(cell.text.as_ref(), "▀" | "▄" | "█" | " ")
+        })
+        || cells.windows(2).any(|pair| pair[0].column == pair[1].column)
+    {
+        return None;
+    }
+
+    let mut prepared = PreparedGpuRow::default();
+    let viewport = PixelRect::new(
+        geometry.content_x,
+        geometry.content_y,
+        geometry.content_width,
+        geometry.content_height,
+    );
+    let cursor = snapshot
+        .cursor()
+        .filter(|cursor| cursor.row == row && cursor.shape == rterm_terminal::CursorShape::Block);
+    for cell in cells.iter().filter(|cell| !cell.conceal && cell.text.as_ref() != " ") {
+        let rect = block_rect(geometry, row, usize::from(cell.column), 1, cell.text.as_ref());
+        let Some(rect) = rect.intersection(viewport) else {
+            continue;
+        };
+        let (mut foreground, _) = effective_cell_colors(
+            cell,
+            paint.bold_brightens_ansi_colors,
+            paint.default_foreground,
+            paint.default_background,
+            paint.ansi_palette.as_ref(),
+            paint.indexed_palette.as_ref(),
+        );
+        let opacity = text_foreground_alpha(
+            cell,
+            paint.text_blink_opacity_alpha,
+            paint.rapid_text_blink_opacity_alpha,
+        );
+        foreground[3] = modulate_alpha(foreground[3], opacity);
+        let block = super::GpuQuad::new(super::GpuLayer::Glyph, rect, foreground);
+        if let Some(last) = prepared.blocks.last_mut()
+            && let Some(joined) = last.join_horizontal(block)
+        {
+            *last = joined;
+        } else {
+            prepared.blocks.push(block);
+        }
+        prepared.custom_block_glyphs += 1;
+        if let Some(color) = cursor_foreground
+            && cursor.is_some_and(|cursor| cursor.column == cell.column)
+        {
+            prepared
+                .blocks
+                .push(super::GpuQuad::new(super::GpuLayer::Cursor, rect, color));
+        }
+    }
+    Some(prepared)
+}
+
+fn block_rect(geometry: RenderGeometry, row: u16, column: usize, columns: usize, text: &str) -> PixelRect {
+    let upper = geometry.cell_height.div_ceil(2);
+    let (offset, height) = match text {
+        "▀" => (0, upper),
+        "▄" => (upper, geometry.cell_height - upper),
+        _ => (0, geometry.cell_height),
+    };
+    PixelRect::new(
+        geometry.content_x.saturating_add(
+            u32::try_from(column).unwrap_or(u32::MAX).saturating_mul(geometry.cell_width),
+        ),
+        geometry.content_y.saturating_add(u32::from(row).saturating_mul(geometry.cell_height)).saturating_add(offset),
+        u32::try_from(columns).unwrap_or(u32::MAX).saturating_mul(geometry.cell_width),
+        height,
+    )
+}
+
 struct GlyphonState {
     viewport: Viewport,
     atlas: TextAtlas,
@@ -792,6 +881,30 @@ impl GpuText {
         clippy::too_many_lines,
         reason = "one row preparation pass keeps shaping, raster identity, clipping, and cursor redraw ordering explicit"
     )]
+    fn try_prepare_block_row(
+        &mut self,
+        snapshot: &TerminalRenderSnapshot,
+        row: u16,
+        geometry: RenderGeometry,
+        paint: &TextPaintConfig,
+        report: &mut GpuTextPrepareReport,
+    ) -> bool {
+        let Some(prepared) =
+            prepare_block_row(snapshot, row, geometry, paint, self.config.cursor_foreground)
+        else {
+            return false;
+        };
+        report.custom_block_glyphs += prepared.custom_block_glyphs;
+        for quad in &prepared.blocks {
+            if quad.layer() == super::GpuLayer::Cursor {
+                report.cursor_foreground_glyphs += 1;
+                report.cursor_foreground_bounds.push(quad.rect());
+            }
+        }
+        self.row_cache.insert(row, prepared);
+        true
+    }
+
     fn prepare_rows(
         &mut self,
         snapshot: &TerminalRenderSnapshot,
@@ -802,6 +915,15 @@ impl GpuText {
         report: &mut GpuTextPrepareReport,
     ) -> Result<(), GpuLayerError> {
         for row in row_numbers {
+            // The graph paints styled spaces and their decorations separately.
+            // A background-only row has no visible glyph or cursor foreground.
+            if snapshot.row_cells(row).iter().all(|cell| cell.text.as_ref() == " ") {
+                self.row_cache.insert(row, PreparedGpuRow::default());
+                continue;
+            }
+            if self.try_prepare_block_row(snapshot, row, geometry, paint, report) {
+                continue;
+            }
             let plan = row_shape_plan(snapshot, row, columns);
             if plan.clusters.is_empty() {
                 self.row_cache.insert(row, PreparedGpuRow::default());
@@ -861,48 +983,28 @@ impl GpuText {
                     paint.rapid_text_blink_opacity_alpha,
                 );
                 let alpha = modulate_alpha(foreground[3], blink_alpha);
-                if shaped
+                let text = shaped
                     .text
                     .get(glyph.byte_range.clone())
-                    .is_some_and(|text| text.chars().all(|character| character == '\u{2588}'))
-                {
+                    .unwrap_or_default();
+                let full_block = text.chars().all(|character| character == '\u{2588}');
+                let half_block = !style.italic
+                    && style.vertical_align == rterm_terminal::VerticalAlign::Baseline
+                    && matches!(text, "▀" | "▄");
+                if !text.is_empty() && (full_block || half_block) {
                     let logical_cluster = glyph.cluster_range.start;
                     let visual_start = visual_starts[logical_cluster];
                     let cell_width = glyph.cell_span.end.saturating_sub(glyph.cell_span.start);
                     prepared_row.blocks.push(super::GpuQuad::new(
                         super::GpuLayer::Glyph,
-                        PixelRect::new(
-                            geometry.content_x.saturating_add(
-                                u32::try_from(visual_start)
-                                    .unwrap_or(u32::MAX)
-                                    .saturating_mul(geometry.cell_width),
-                            ),
-                            geometry.content_y.saturating_add(
-                                u32::from(row).saturating_mul(geometry.cell_height),
-                            ),
-                            u32::try_from(cell_width)
-                                .unwrap_or(u32::MAX)
-                                .saturating_mul(geometry.cell_width),
-                            geometry.cell_height,
-                        ),
+                        block_rect(geometry, row, visual_start, cell_width, text),
                         [foreground[0], foreground[1], foreground[2], alpha],
                     ));
                     report.custom_block_glyphs = report.custom_block_glyphs.saturating_add(1);
                     if let Some((cursor, visual_cell, cursor_foreground)) = cursor_redraw
                         && glyph.cell_span.contains(&usize::from(cursor.column))
                     {
-                        let cursor_x = u32::try_from(visual_cell)
-                            .unwrap_or(u32::MAX)
-                            .saturating_mul(geometry.cell_width)
-                            .saturating_add(geometry.content_x);
-                        let cursor_rect = PixelRect::new(
-                            cursor_x,
-                            geometry.content_y.saturating_add(
-                                u32::from(row).saturating_mul(geometry.cell_height),
-                            ),
-                            geometry.cell_width,
-                            geometry.cell_height,
-                        );
+                        let cursor_rect = block_rect(geometry, row, visual_cell, 1, text);
                         prepared_row.blocks.push(super::GpuQuad::new(
                             super::GpuLayer::Cursor,
                             cursor_rect,

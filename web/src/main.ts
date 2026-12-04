@@ -4,6 +4,17 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
+import { installBenchmarkObserver } from './benchmark-observer';
+import { installCommandComposer } from './command-composer';
+import {
+  captureTabLayout,
+  restoreTabLayout,
+  type SavedTabLayout,
+  type SplitDirection,
+  type SplitNode,
+  type WindowLayout,
+  type WorkspaceNode,
+} from './workspace-layout';
 
 import {
   PROTOCOL_VERSION,
@@ -17,7 +28,6 @@ import './styles.css';
 
 type ConnectionState = 'connecting' | 'open' | 'closing' | 'exited' | 'failed';
 type RendererMode = 'GPU' | 'CPU';
-type SplitDirection = 'horizontal' | 'vertical';
 type ThemeName = 'midnight' | 'dark' | 'light';
 type RendererSetting = 'auto' | 'gpu' | 'cpu';
 
@@ -27,17 +37,6 @@ type Settings = {
   renderer: RendererSetting;
   scrollback: number;
 };
-
-type PaneNode = { kind: 'pane'; paneId: string };
-type SplitNode = {
-  kind: 'split';
-  id: string;
-  direction: SplitDirection;
-  ratio: number;
-  first: WorkspaceNode;
-  second: WorkspaceNode;
-};
-type WorkspaceNode = PaneNode | SplitNode;
 
 type Workspace = {
   id: string;
@@ -79,15 +78,15 @@ type TerminalPane = {
 };
 
 type SearchMatch = { paneId: string; row: number; column: number; length: number };
+type TerminalWindow = { label: string; title: string };
+type WindowShortcut = 'new' | 'next' | 'fullscreen';
 
 const terminalWorkspace = document.querySelector<HTMLElement>('#terminal');
 const sessionTabs = document.querySelector<HTMLElement>('#session-tabs');
 const newSessionElement = document.querySelector<HTMLButtonElement>('#new-session');
 const searchToggleElement = document.querySelector<HTMLButtonElement>('#search-toggle');
-const splitToggleElement = document.querySelector<HTMLButtonElement>('#split-toggle');
 const settingsToggleElement = document.querySelector<HTMLButtonElement>('#settings-toggle');
 const searchPopoverElement = document.querySelector<HTMLElement>('#search-popover');
-const splitPopoverElement = document.querySelector<HTMLElement>('#split-popover');
 const settingsPopoverElement = document.querySelector<HTMLElement>('#settings-popover');
 const searchInputElement = document.querySelector<HTMLInputElement>('#search-input');
 const searchPreviousElement = document.querySelector<HTMLButtonElement>('#search-previous');
@@ -98,12 +97,17 @@ const settingsThemeElement = document.querySelector<HTMLSelectElement>('#setting
 const settingsRendererElement = document.querySelector<HTMLSelectElement>('#settings-renderer');
 const settingsScrollbackElement = document.querySelector<HTMLSelectElement>('#settings-scrollback');
 const statusElement = document.querySelector<HTMLElement>('#connection-status');
-const sessionContextElement = document.querySelector<HTMLElement>('#session-context');
+const activeSessionTitleElement = document.querySelector<HTMLElement>('#active-session-title');
+const activeSessionShellElement = document.querySelector<HTMLElement>('#active-session-shell');
 const workspaceNoticeElement = document.querySelector<HTMLElement>('#workspace-notice');
 const terminalSizeElement = document.querySelector<HTMLElement>('#terminal-size');
 const rendererModeElement = document.querySelector<HTMLElement>('#renderer-mode');
 const restartElement = document.querySelector<HTMLButtonElement>('#restart');
 const windowControlsElement = document.querySelector<HTMLElement>('#window-controls');
+const desktopControlsElement = document.querySelector<HTMLElement>('#desktop-controls');
+const windowListElement = document.querySelector<HTMLElement>('#window-list');
+const newWindowElement = document.querySelector<HTMLButtonElement>('#new-window');
+const fullscreenElement = document.querySelector<HTMLButtonElement>('#window-fullscreen');
 const minimizeElement = document.querySelector<HTMLButtonElement>('#window-minimize');
 const maximizeElement = document.querySelector<HTMLButtonElement>('#window-maximize');
 const closeElement = document.querySelector<HTMLButtonElement>('#window-close');
@@ -113,10 +117,8 @@ if (
   !sessionTabs ||
   !newSessionElement ||
   !searchToggleElement ||
-  !splitToggleElement ||
   !settingsToggleElement ||
   !searchPopoverElement ||
-  !splitPopoverElement ||
   !settingsPopoverElement ||
   !searchInputElement ||
   !searchPreviousElement ||
@@ -127,12 +129,17 @@ if (
   !settingsRendererElement ||
   !settingsScrollbackElement ||
   !statusElement ||
-  !sessionContextElement ||
+  !activeSessionTitleElement ||
+  !activeSessionShellElement ||
   !workspaceNoticeElement ||
   !terminalSizeElement ||
   !rendererModeElement ||
   !restartElement ||
   !windowControlsElement ||
+  !desktopControlsElement ||
+  !windowListElement ||
+  !newWindowElement ||
+  !fullscreenElement ||
   !minimizeElement ||
   !maximizeElement ||
   !closeElement
@@ -144,10 +151,8 @@ const workspaceRoot = terminalWorkspace;
 const tabs = sessionTabs;
 const newSessionButton = newSessionElement;
 const searchToggle = searchToggleElement;
-const splitToggle = splitToggleElement;
 const settingsToggle = settingsToggleElement;
 const searchPopover = searchPopoverElement;
-const splitPopover = splitPopoverElement;
 const settingsPopover = settingsPopoverElement;
 const searchInput = searchInputElement;
 const searchPrevious = searchPreviousElement;
@@ -158,22 +163,38 @@ const settingsTheme = settingsThemeElement;
 const settingsRenderer = settingsRendererElement;
 const settingsScrollback = settingsScrollbackElement;
 const status = statusElement;
-const sessionContext = sessionContextElement;
+const activeSessionTitle = activeSessionTitleElement;
+const activeSessionShell = activeSessionShellElement;
+activeSessionShell.setAttribute('role', 'status');
 const workspaceNotice = workspaceNoticeElement;
 const terminalSize = terminalSizeElement;
 const rendererMode = rendererModeElement;
 const restart = restartElement;
 const windowControls = windowControlsElement;
+const desktopControls = desktopControlsElement;
+const windowList = windowListElement;
+const newWindow = newWindowElement;
+const fullscreen = fullscreenElement;
 const minimize = minimizeElement;
 const maximize = maximizeElement;
 const close = closeElement;
+const desktopWindow = isTauri() ? getCurrentWindow() : undefined;
+const macOS = /Macintosh|Mac OS X/.test(navigator.userAgent);
+const compactSessionRail = window.matchMedia('(max-width: 600px)');
+
+function updateSessionRailOrientation(): void {
+  tabs.setAttribute('aria-orientation', compactSessionRail.matches ? 'horizontal' : 'vertical');
+}
+
+compactSessionRail.addEventListener('change', updateSessionRailOrientation);
+updateSessionRailOrientation();
 
 const MAX_SESSIONS = 8;
 const SOCKET_INPUT_HIGH_WATER_BYTES = 1_048_576;
 const SETTINGS_STORAGE_KEY = 'rterm.web.settings.v2';
 const DEFAULT_SETTINGS: Settings = {
   fontSize: 14,
-  theme: 'midnight',
+  theme: 'dark',
   renderer: 'auto',
   scrollback: 10_000,
 };
@@ -193,6 +214,7 @@ let searchIndex = -1;
 let searchPaneId: string | null = null;
 let searchRevision = -1;
 let searchQuery: string | null = null;
+let windowListRequest = 0;
 
 function loadSettings(): Settings {
   try {
@@ -226,26 +248,12 @@ function isNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-function setMaximizedState(value: boolean): void {
-  maximize.dataset.maximized = String(value);
-  maximize.setAttribute('aria-label', value ? 'Restore window' : 'Maximize window');
-  maximize.title = value ? 'Restore window' : 'Maximize window';
-  const glyph = maximize.querySelector('span');
-  if (glyph) {
-    glyph.textContent = value ? '❐' : '□';
-  }
-}
-
-function isMacOSWindow(): boolean {
-  return /Macintosh|Mac OS X/.test(navigator.userAgent);
-}
-
 function isAppSessionShortcut(event: KeyboardEvent): boolean {
   const key = event.key.toLowerCase();
   if (event.type !== 'keydown' || event.altKey || (key !== 't' && key !== 'w')) {
     return false;
   }
-  return isMacOSWindow()
+  return macOS
     ? event.metaKey && !event.ctrlKey && !event.shiftKey
     : event.ctrlKey && !event.metaKey && event.shiftKey;
 }
@@ -256,92 +264,216 @@ function isSearchShortcut(event: KeyboardEvent): boolean {
     event.key.toLowerCase() === 'f' &&
     !event.altKey &&
     !event.shiftKey &&
-    (isMacOSWindow() ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+    (macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
   );
 }
 
-async function setupTauriWindowControls(): Promise<void> {
-  if (!isTauri()) {
+function desktopWindowShortcut(event: KeyboardEvent): WindowShortcut | undefined {
+  if (!desktopWindow || macOS || event.type !== 'keydown' || event.isComposing || event.altKey || event.metaKey) {
+    return undefined;
+  }
+  if (event.key === 'F11' && !event.ctrlKey && !event.shiftKey) {
+    return 'fullscreen';
+  }
+  if (event.ctrlKey && event.shiftKey) {
+    if (event.key.toLowerCase() === 'n') {
+      return 'new';
+    }
+    if (event.code === 'Backquote') {
+      return 'next';
+    }
+  }
+  return undefined;
+}
+
+function runWindowAction(action: Promise<unknown>, message: string): void {
+  void action.catch(() => showNotice(message));
+}
+
+async function refreshWindowState(): Promise<void> {
+  if (!desktopWindow) {
     return;
   }
-  const appWindow = getCurrentWindow();
-  const macOS = isMacOSWindow();
-  document.documentElement.dataset.tauriWindow = 'true';
-  windowControls.dataset.platform = macOS ? 'macos' : 'other';
-  windowControls.hidden = false;
-  minimize.addEventListener('click', () => void appWindow.minimize());
-  maximize.addEventListener('click', () => {
-    void appWindow
-      .toggleMaximize()
-      .then(() => appWindow.isMaximized())
-      .then(setMaximizedState)
-      .catch(() => {});
-  });
-  close.addEventListener('click', () => void appWindow.close());
-  try {
-    setMaximizedState(await appWindow.isMaximized());
-    await appWindow.onResized(() => {
-      void appWindow.isMaximized().then(setMaximizedState);
-    });
-  } catch {
-    // Window state is optional; controls remain usable without it.
+  const [maximized, full] = await Promise.all([
+    desktopWindow.isMaximized(),
+    desktopWindow.isFullscreen(),
+  ]);
+  document.documentElement.toggleAttribute('data-window-expanded', maximized || full);
+  const label = full ? 'Exit full screen' : maximized ? 'Restore window' : 'Maximize window';
+  maximize.setAttribute('aria-label', label);
+  maximize.title = label;
+  const glyph = maximize.querySelector('span');
+  if (glyph) {
+    glyph.textContent = maximized || full ? '❐' : '□';
+  }
+  fullscreen.textContent = full ? 'Exit full screen' : 'Enter full screen';
+}
+
+async function toggleWindowFullscreen(): Promise<void> {
+  if (desktopWindow) {
+    await desktopWindow.setFullscreen(!(await desktopWindow.isFullscreen()));
+    await refreshWindowState();
   }
 }
 
-void setupTauriWindowControls();
+async function toggleWindowMaximize(): Promise<void> {
+  if (!desktopWindow) {
+    return;
+  }
+  if (await desktopWindow.isFullscreen()) {
+    await desktopWindow.setFullscreen(false);
+  } else {
+    await desktopWindow.toggleMaximize();
+  }
+  await refreshWindowState();
+}
+
+async function refreshWindowList(): Promise<void> {
+  const request = ++windowListRequest;
+  const windows = await invoke<TerminalWindow[]>('list_terminal_windows');
+  if (request !== windowListRequest || settingsPopover.hidden) {
+    return;
+  }
+  windowList.replaceChildren(...windows.map(({ label, title }) => {
+    const entry = document.createElement('button');
+    const current = label === desktopWindow?.label;
+    entry.type = 'button';
+    entry.className = 'popover-action';
+    entry.textContent = current ? `${title} (current)` : title;
+    if (current) {
+      entry.setAttribute('aria-current', 'true');
+    }
+    entry.addEventListener('click', () => {
+      closeHeaderPopovers();
+      activePane()?.terminal.focus();
+      if (!current) {
+        runWindowAction(invoke('focus_terminal_window', { label }), 'Unable to switch windows');
+      }
+    });
+    return entry;
+  }));
+}
+
+async function focusNextWindow(): Promise<void> {
+  const windows = await invoke<TerminalWindow[]>('list_terminal_windows');
+  if (windows.length > 1) {
+    const current = windows.findIndex(({ label }) => label === desktopWindow?.label);
+    const next = windows[(current + 1) % windows.length];
+    await invoke('focus_terminal_window', { label: next.label });
+  }
+}
+
+function setupTauriWindowControls(): void {
+  if (!desktopWindow) {
+    return;
+  }
+  const appWindow = desktopWindow;
+  document.documentElement.dataset.tauriWindow = 'true';
+  windowControls.hidden = macOS;
+  if (macOS) {
+    document.documentElement.dataset.nativeWindowControls = 'true';
+  }
+  desktopControls.hidden = false;
+  minimize.addEventListener('click', () => runWindowAction(appWindow.minimize(), 'Unable to minimize window'));
+  maximize.addEventListener('click', () => runWindowAction(toggleWindowMaximize(), 'Unable to resize window'));
+  close.addEventListener('click', () => runWindowAction(appWindow.close(), 'Unable to close window'));
+  newWindow.addEventListener('click', () => {
+    closeHeaderPopovers();
+    activePane()?.terminal.focus();
+    runWindowAction(invoke('create_terminal_window'), 'Unable to open another window');
+  });
+  fullscreen.addEventListener('click', () => {
+    closeHeaderPopovers();
+    activePane()?.terminal.focus();
+    runWindowAction(toggleWindowFullscreen(), 'Unable to change full-screen mode');
+  });
+  const syncState = () => void refreshWindowState().catch(() => {});
+  let resizeTimer: number | undefined;
+  syncState();
+  void appWindow.onResized(() => {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(syncState, 80);
+  }).catch(() => {});
+}
 
 function terminalTheme(theme: ThemeName): Record<string, string> {
   if (theme === 'light') {
     return {
-      background: '#f7f9fb',
-      foreground: '#253547',
-      cursor: '#008f8a',
-      selectionBackground: '#b8d7e8',
-      black: '#253547',
-      red: '#b42318',
-      green: '#18794e',
-      yellow: '#8a5a00',
-      blue: '#175cd3',
-      magenta: '#8e3ec9',
-      cyan: '#087f8c',
-      white: '#eef2f6',
-      brightBlack: '#66788a',
-      brightRed: '#d92d20',
-      brightGreen: '#039855',
-      brightYellow: '#b54708',
-      brightBlue: '#1570ef',
-      brightMagenta: '#9e5bd3',
-      brightCyan: '#0e9f9a',
-      brightWhite: '#101828',
+      background: '#fff9f3',
+      foreground: '#392b31',
+      cursor: '#b84f21',
+      selectionBackground: '#f1c9b3',
+      black: '#392b31',
+      red: '#ad302a',
+      green: '#347143',
+      yellow: '#805900',
+      blue: '#315ca2',
+      magenta: '#873e82',
+      cyan: '#216a70',
+      white: '#5f5058',
+      brightBlack: '#75666d',
+      brightRed: '#c93c31',
+      brightGreen: '#348049',
+      brightYellow: '#966100',
+      brightBlue: '#386fc2',
+      brightMagenta: '#9b5096',
+      brightCyan: '#2c7f81',
+      brightWhite: '#251c21',
     };
   }
-  const dark = theme === 'dark';
+  if (theme === 'dark') {
+    return {
+      background: '#0d1117',
+      foreground: '#d6deeb',
+      cursor: '#41d9cf',
+      selectionBackground: '#264f78',
+      black: '#0d1117',
+      red: '#ff7b72',
+      green: '#7ee787',
+      yellow: '#e3b341',
+      blue: '#79c0ff',
+      magenta: '#d2a8ff',
+      cyan: '#a5d6ff',
+      white: '#f0f6fc',
+      brightBlack: '#6d7b87',
+      brightRed: '#ffa198',
+      brightGreen: '#a1ecaa',
+      brightYellow: '#f0c674',
+      brightBlue: '#a5d6ff',
+      brightMagenta: '#e1bdff',
+      brightCyan: '#b3f0ff',
+      brightWhite: '#ffffff',
+    };
+  }
   return {
-    background: dark ? '#0d1117' : '#090e15',
-    foreground: '#d6deeb',
-    cursor: '#41d9cf',
-    selectionBackground: '#264f78',
-    black: dark ? '#0d1117' : '#090e15',
-    red: '#ff7b72',
-    green: '#7ee787',
-    yellow: '#d2a8ff',
-    blue: '#79c0ff',
-    magenta: '#d2a8ff',
-    cyan: '#a5d6ff',
-    white: '#f0f6fc',
-    brightBlack: '#484f58',
-    brightRed: '#ffa198',
-    brightGreen: '#56d364',
-    brightYellow: '#e3b341',
-    brightBlue: '#a5d6ff',
-    brightMagenta: '#b58cf0',
-    brightCyan: '#b3f0ff',
-    brightWhite: '#ffffff',
+    background: '#241a25',
+    foreground: '#f4e8e0',
+    cursor: '#f08a50',
+    selectionBackground: '#59404e',
+    black: '#493a45',
+    red: '#f49790',
+    green: '#a7d39d',
+    yellow: '#eac58c',
+    blue: '#9ab8ed',
+    magenta: '#d1abd8',
+    cyan: '#8ccac3',
+    white: '#f4e8e0',
+    brightBlack: '#ad9aa2',
+    brightRed: '#ffb4aa',
+    brightGreen: '#c0ebb3',
+    brightYellow: '#ffdaa5',
+    brightBlue: '#bfd1ff',
+    brightMagenta: '#edcaed',
+    brightCyan: '#ace9dd',
+    brightWhite: '#fffaf5',
   };
 }
 
 function applyDocumentTheme(): void {
   document.documentElement.dataset.theme = settings.theme;
+  if (desktopWindow) {
+    settingsPopover.dataset.rUiTheme = settings.theme === 'dark' ? 'dark' : 'light';
+  }
 }
 
 function createTerminal(): Terminal {
@@ -349,8 +481,11 @@ function createTerminal(): Terminal {
     allowTransparency: false,
     cursorBlink: true,
     cursorStyle: 'block',
-    fontFamily: '"SFMono-Regular", "Cascadia Code", "Roboto Mono", Menlo, Consolas, monospace',
+    fontFamily: '"SF Mono", SFMono-Regular, Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", monospace',
     fontSize: settings.fontSize,
+    fontWeight: 400,
+    fontWeightBold: 600,
+    lineHeight: 1.22,
     scrollback: settings.scrollback,
     theme: terminalTheme(settings.theme),
   });
@@ -362,6 +497,18 @@ function activeWorkspace(): Workspace | undefined {
 
 function activePane(): TerminalPane | undefined {
   return activePaneId ? panes.get(activePaneId) : undefined;
+}
+
+function saveDesktopLayout(): void {
+  if (!desktopWindow || workspaces.size === 0) {
+    return;
+  }
+  const ordered = [...workspaces.values()];
+  const layout: WindowLayout = {
+    activeTab: Math.max(0, ordered.findIndex((workspace) => workspace.id === activeWorkspaceId)),
+    tabs: ordered.map(({ root, activePaneId }) => captureTabLayout(root, activePaneId)),
+  };
+  void invoke('save_terminal_layout', { layout }).catch(() => {});
 }
 
 function showNotice(message: string): void {
@@ -417,13 +564,10 @@ function updateWorkspaceTabLabel(workspace: Workspace): void {
     .map((paneId) => panes.get(paneId))
     .find((candidate): candidate is TerminalPane => Boolean(candidate));
   const hasCustomTitle = Boolean(pane?.title && pane.title !== pane.label);
-  const label = hasCustomTitle
-    ? pane?.title ?? workspace.label
-    : pane?.shell
-      ? `${workspace.label} · ${shellName(pane.shell)}`
-      : workspace.label;
+  const label = hasCustomTitle ? pane?.title ?? workspace.label : workspace.label;
   workspace.labelElement.textContent = label;
-  workspace.tab.setAttribute('aria-label', label);
+  workspace.tab.dataset.state = pane?.state ?? 'connecting';
+  workspace.tab.setAttribute('aria-label', pane?.shell ? `${label} · ${shellName(pane.shell)}` : label);
 }
 
 function updateWorkspaceTab(workspace: Workspace): void {
@@ -439,7 +583,20 @@ function updateSessionChrome(pane: TerminalPane | undefined): void {
   }
   status.dataset.state = pane.state;
   status.textContent = pane.statusText;
-  sessionContext.textContent = pane.title || pane.label;
+  activeSessionTitle.textContent = workspaces.get(pane.workspaceId)?.labelElement.textContent || pane.title || pane.label;
+  const metadata = paneMetadata(pane);
+  if (activeSessionShell.textContent !== metadata) {
+    activeSessionShell.textContent = metadata;
+  }
+  activeSessionShell.title = metadata;
+  const accessibleMetadata = [
+    pane.shell ? `Shell: ${shellName(pane.shell)}` : '',
+    pane.cwd ? `Working directory: ${pane.cwd}` : '',
+  ].filter(Boolean).join(', ');
+  if (activeSessionShell.getAttribute('aria-label') !== accessibleMetadata) {
+    activeSessionShell.setAttribute('aria-label', accessibleMetadata);
+  }
+  activeSessionShell.hidden = !metadata;
   terminalSize.textContent = `${pane.terminal.cols} × ${pane.terminal.rows}`;
   rendererMode.textContent = pane.rendererMode;
   restart.hidden = pane.state !== 'exited' && pane.state !== 'failed';
@@ -459,6 +616,21 @@ function setPaneStatus(pane: TerminalPane, state: ConnectionState, text: string)
   pane.statusText = text;
   updatePaneHeader(pane);
   scheduleFunctionalPublish();
+}
+
+const refreshBridge = (window as Window & {
+  webkit?: { messageHandlers?: { rtermDisplayActivity?: { postMessage(data: number): void } } };
+}).webkit?.messageHandlers?.rtermDisplayActivity;
+let previousOutput = -Infinity;
+let lastRefreshHint = -Infinity;
+
+function noteActiveOutput(): void {
+  const now = performance.now();
+  if (now - previousOutput < 40 && now - lastRefreshHint >= 400) {
+    refreshBridge?.postMessage(1);
+    lastRefreshHint = now;
+  }
+  previousOutput = now;
 }
 
 function isPaneVisible(pane: TerminalPane): boolean {
@@ -522,7 +694,7 @@ function updateVisiblePanes(): void {
   updateAllHeaders();
 }
 
-function setActiveWorkspace(id: string): void {
+function setActiveWorkspace(id: string, focusTerminal = true): void {
   const next = workspaces.get(id);
   if (!next) {
     return;
@@ -539,7 +711,10 @@ function setActiveWorkspace(id: string): void {
   }
   updateVisiblePanes();
   updateSessionChrome(activePane());
-  activePane()?.terminal.focus();
+  if (focusTerminal) {
+    activePane()?.terminal.focus();
+  }
+  saveDesktopLayout();
   scheduleFunctionalPublish();
 }
 
@@ -563,6 +738,7 @@ function setActivePane(id: string): void {
   updateVisiblePanes();
   updateSessionChrome(pane);
   pane.terminal.focus();
+  saveDesktopLayout();
   scheduleFunctionalPublish();
 }
 
@@ -600,18 +776,23 @@ function sendControl(pane: TerminalPane, message: ClientMessage): void {
   }
 }
 
-function sendTerminalInput(pane: TerminalPane, bytes: Uint8Array): void {
+function sendTerminalInput(pane: TerminalPane, bytes: Uint8Array): boolean {
   const socket = pane.socket;
   if (!pane.sessionOpen || !socket || socket.readyState !== WebSocket.OPEN) {
-    return;
+    return false;
   }
   if (socket.bufferedAmount > SOCKET_INPUT_HIGH_WATER_BYTES) {
     pane.sessionOpen = false;
     setPaneStatus(pane, 'failed', 'Connection backpressure');
     socket.close(1009, 'input backpressure');
-    return;
+    return false;
   }
-  socket.send(bytes);
+  try {
+    socket.send(bytes);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseOsc7Cwd(data: string): string | undefined {
@@ -671,6 +852,7 @@ function connectPane(pane: TerminalPane, reset: boolean): void {
       return;
     }
     if (typeof event.data !== 'string') {
+      if (refreshBridge && !document.hidden && isPaneVisible(pane)) noteActiveOutput();
       pane.terminal.write(new Uint8Array(event.data));
       return;
     }
@@ -687,7 +869,8 @@ function connectPane(pane: TerminalPane, reset: boolean): void {
       updatePaneHeader(pane);
       setPaneStatus(pane, 'open', 'Connected');
       scheduleFit(pane);
-      if (pane.id === activePaneId) {
+      if (pane.id === activePaneId &&
+          (document.activeElement === document.body || pane.element.contains(document.activeElement))) {
         pane.terminal.focus();
       }
       return;
@@ -817,6 +1000,7 @@ function renderNode(node: WorkspaceNode): HTMLElement {
 }
 
 function renderWorkspace(workspace: Workspace): void {
+  workspace.element.dataset.paneCount = String(workspace.paneIds.size);
   workspace.content.replaceChildren(renderNode(workspace.root));
   updateVisiblePanes();
 }
@@ -847,60 +1031,10 @@ function beginDividerDrag(event: PointerEvent, node: SplitNode, split: HTMLEleme
     window.removeEventListener('pointermove', update);
     window.removeEventListener('pointerup', finish);
     updateVisiblePanes();
+    saveDesktopLayout();
   };
   window.addEventListener('pointermove', update);
   window.addEventListener('pointerup', finish, { once: true });
-}
-
-function createPaneMenu(pane: TerminalPane, header: HTMLElement, more: HTMLButtonElement): void {
-  const menu = document.createElement('div');
-  menu.className = 'pane-menu';
-  menu.hidden = true;
-  const actions: Array<[string, string]> = [
-    ['right', 'Split right'],
-    ['down', 'Split down'],
-    ['three', 'Three-pane layout'],
-    ['close', 'Close pane'],
-  ];
-  for (const [action, label] of actions) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.dataset.paneAction = action;
-    button.textContent = label;
-    button.addEventListener('click', (event) => {
-      event.stopPropagation();
-      menu.hidden = true;
-      const workspace = workspaces.get(pane.workspaceId);
-      if (!workspace) {
-        return;
-      }
-      if (action === 'right') {
-        splitPane(workspace, pane.id, 'horizontal');
-      } else if (action === 'down') {
-        splitPane(workspace, pane.id, 'vertical');
-      } else if (action === 'three') {
-        threePaneLayout(workspace, pane.id);
-      } else {
-        closePane(pane);
-      }
-    });
-    menu.append(button);
-  }
-  more.addEventListener('click', (event) => {
-    event.stopPropagation();
-    setActivePane(pane.id);
-    hidePaneMenus(menu);
-    menu.hidden = false;
-  });
-  header.append(menu);
-}
-
-function hidePaneMenus(except?: HTMLElement): void {
-  document.querySelectorAll<HTMLElement>('.pane-menu').forEach((menu) => {
-    if (menu !== except) {
-      menu.hidden = true;
-    }
-  });
 }
 
 function createPane(workspace: Workspace): TerminalPane {
@@ -921,13 +1055,13 @@ function createPane(workspace: Workspace): TerminalPane {
   const metaElement = document.createElement('span');
   metaElement.className = 'pane-meta';
   metaElement.hidden = true;
-  const more = document.createElement('button');
-  more.className = 'pane-more';
-  more.type = 'button';
-  more.setAttribute('aria-label', `More actions for ${label}`);
-  more.title = 'Pane actions';
-  more.textContent = '⋯';
-  header.append(titleElement, metaElement, more);
+  const closeButton = document.createElement('button');
+  closeButton.className = 'pane-close';
+  closeButton.type = 'button';
+  closeButton.setAttribute('aria-label', `Close ${label}`);
+  closeButton.title = 'Close pane';
+  closeButton.textContent = '×';
+  header.append(titleElement, metaElement, closeButton);
   const mount = document.createElement('section');
   mount.className = 'terminal-container';
   mount.setAttribute('aria-label', `${label} terminal`);
@@ -938,6 +1072,9 @@ function createPane(workspace: Workspace): TerminalPane {
   workspace.content.append(element);
 
   const terminal = createTerminal();
+  if (import.meta.env.MODE === 'benchmark') {
+    installBenchmarkObserver(terminal);
+  }
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
   terminal.open(mount);
@@ -973,7 +1110,7 @@ function createPane(workspace: Workspace): TerminalPane {
       event.key.toLowerCase() === 'v' &&
       (event.ctrlKey || event.metaKey) &&
       !event.altKey;
-    return !(pasteShortcut || isAppSessionShortcut(event) || isSearchShortcut(event));
+    return !(pasteShortcut || isAppSessionShortcut(event) || isSearchShortcut(event) || desktopWindowShortcut(event));
   });
   terminal.onData((data) => sendTerminalInput(pane, encodeTerminalInput(data)));
   terminal.onBinary((data) => sendTerminalInput(pane, encodeBinaryInput(data)));
@@ -1005,13 +1142,16 @@ function createPane(workspace: Workspace): TerminalPane {
     return false;
   });
   element.addEventListener('pointerdown', () => setActivePane(pane.id));
-  createPaneMenu(pane, header, more);
+  closeButton.addEventListener('click', (event) => {
+    event.stopPropagation();
+    closePane(pane);
+  });
   updatePaneHeader(pane);
   updateNewSessionState();
   return pane;
 }
 
-function createWorkspace(): Workspace | undefined {
+function createWorkspace(saved?: SavedTabLayout): Workspace | undefined {
   if (panes.size >= MAX_SESSIONS) {
     showNotice('Maximum of 8 terminal panes reached');
     return undefined;
@@ -1060,9 +1200,15 @@ function createWorkspace(): Workspace | undefined {
     activePaneId: '',
   };
   workspaces.set(id, workspace);
-  const pane = createPane(workspace);
-  workspace.root = { kind: 'pane', paneId: pane.id };
-  workspace.activePaneId = pane.id;
+  if (saved) {
+    const layout = restoreTabLayout(saved, () => createPane(workspace).id, () => `split-${++splitSequence}`);
+    workspace.root = layout.root;
+    workspace.activePaneId = layout.activePaneId;
+  } else {
+    const pane = createPane(workspace);
+    workspace.root = { kind: 'pane', paneId: pane.id };
+    workspace.activePaneId = pane.id;
+  }
   updateWorkspaceTabLabel(workspace);
   tab.addEventListener('click', (event) => {
     if ((event.target as HTMLElement).closest('.session-tab-close')) {
@@ -1071,9 +1217,32 @@ function createWorkspace(): Workspace | undefined {
     setActiveWorkspace(workspace.id);
   });
   tab.addEventListener('keydown', (event) => {
+    if (event.target !== tab || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return;
+    }
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       setActiveWorkspace(workspace.id);
+      return;
+    }
+    const ordered = [...workspaces.values()];
+    const index = ordered.indexOf(workspace);
+    const nextKey = compactSessionRail.matches ? 'ArrowRight' : 'ArrowDown';
+    const previousKey = compactSessionRail.matches ? 'ArrowLeft' : 'ArrowUp';
+    let target: Workspace | undefined;
+    if (event.key === 'Home') {
+      target = ordered[0];
+    } else if (event.key === 'End') {
+      target = ordered[ordered.length - 1];
+    } else if (event.key === nextKey) {
+      target = ordered[(index + 1) % ordered.length];
+    } else if (event.key === previousKey) {
+      target = ordered[(index - 1 + ordered.length) % ordered.length];
+    }
+    if (target) {
+      event.preventDefault();
+      setActiveWorkspace(target.id, false);
+      target.tab.focus();
     }
   });
   closeButton.addEventListener('click', (event) => {
@@ -1157,7 +1326,7 @@ function closePane(pane: TerminalPane): void {
     return;
   }
   if (workspace.paneIds.size === 1) {
-    if (workspaces.size > 1) {
+    if (workspaces.size > 1 || desktopWindow) {
       removeWorkspace(workspace);
       return;
     }
@@ -1182,6 +1351,8 @@ function closePane(pane: TerminalPane): void {
     const nextId = firstPaneId(workspace.root);
     workspace.activePaneId = nextId;
     setActivePane(nextId);
+  } else {
+    saveDesktopLayout();
   }
   updateNewSessionState();
 }
@@ -1189,6 +1360,10 @@ function closePane(pane: TerminalPane): void {
 function removeWorkspace(workspace: Workspace): void {
   const wasActive = workspace.id === activeWorkspaceId;
   const remaining = [...workspaces.values()].filter((candidate) => candidate.id !== workspace.id);
+  if (remaining.length === 0 && desktopWindow) {
+    close.click();
+    return;
+  }
   for (const paneId of [...workspace.paneIds]) {
     const pane = panes.get(paneId);
     if (pane) {
@@ -1205,6 +1380,8 @@ function removeWorkspace(workspace: Workspace): void {
     }
   } else if (wasActive) {
     setActiveWorkspace(remaining[remaining.length - 1].id);
+  } else {
+    saveDesktopLayout();
   }
   updateNewSessionState();
 }
@@ -1222,14 +1399,16 @@ function applySettingsToPane(pane: TerminalPane): void {
   }
 }
 
-function applySettings(): void {
+function applySettings(persist = true): void {
   applyDocumentTheme();
   for (const pane of panes.values()) {
     applySettingsToPane(pane);
   }
   updateVisiblePanes();
   updateSessionChrome(activePane());
-  saveSettings();
+  if (persist) {
+    saveSettings();
+  }
 }
 
 function syncSettingsForm(): void {
@@ -1248,6 +1427,9 @@ function toggleHeaderPopover(button: HTMLButtonElement, popover: HTMLElement): v
     if (popover === searchPopover) {
       searchInput.focus();
       updateSearchMatches();
+    } else if (popover === settingsPopover && desktopWindow) {
+      windowList.replaceChildren();
+      runWindowAction(refreshWindowList(), 'Unable to load open windows');
     }
   }
 }
@@ -1255,7 +1437,6 @@ function toggleHeaderPopover(button: HTMLButtonElement, popover: HTMLElement): v
 function closeHeaderPopovers(): void {
   for (const [button, popover] of [
     [searchToggle, searchPopover],
-    [splitToggle, splitPopover],
     [settingsToggle, settingsPopover],
   ] as Array<[HTMLButtonElement, HTMLElement]>) {
     popover.hidden = true;
@@ -1323,7 +1504,7 @@ function selectSearchMatch(): void {
   searchCount.textContent = `${searchIndex + 1} / ${searchMatches.length}`;
 }
 
-function updateSearchMatches(direction = 1): void {
+function updateSearchMatches(direction = 1, advanceAfterRefresh = false): void {
   const pane = activePane();
   const query = searchInput.value;
   if (!pane || query.length === 0) {
@@ -1342,12 +1523,15 @@ function updateSearchMatches(direction = 1): void {
     searchQuery !== query ||
     searchRevision !== pane.bufferRevision;
   if (needsRefresh) {
+    const previousIndex = searchPaneId === pane.id && searchQuery === query ? searchIndex : -1;
     searchMatches = searchLines(pane, query);
     searchPaneId = pane.id;
     searchRevision = pane.bufferRevision;
     searchQuery = query;
     searchInput.dataset.query = query;
-    searchIndex = direction > 0 ? 0 : Math.max(0, searchMatches.length - 1);
+    searchIndex = advanceAfterRefresh && previousIndex >= 0 && searchMatches.length > 0
+      ? (previousIndex + direction + searchMatches.length) % searchMatches.length
+      : direction > 0 ? 0 : Math.max(0, searchMatches.length - 1);
   } else if (searchMatches.length > 0) {
     searchIndex = (searchIndex + direction + searchMatches.length) % searchMatches.length;
   }
@@ -1407,27 +1591,27 @@ newSessionButton.addEventListener('click', () => {
 restart.addEventListener('click', () => {
   const pane = activePane();
   if (pane) {
+    pane.terminal.focus();
     connectPane(pane, true);
   }
 });
 
 searchToggle.addEventListener('click', () => toggleHeaderPopover(searchToggle, searchPopover));
-splitToggle.addEventListener('click', () => toggleHeaderPopover(splitToggle, splitPopover));
 settingsToggle.addEventListener('click', () => toggleHeaderPopover(settingsToggle, settingsPopover));
 searchInput.addEventListener('input', () => updateSearchMatches(1));
 searchInput.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     event.preventDefault();
-    updateSearchMatches(event.shiftKey ? -1 : 1);
+    updateSearchMatches(event.shiftKey ? -1 : 1, true);
   } else if (event.key === 'Escape') {
     event.preventDefault();
     closeHeaderPopovers();
     activePane()?.terminal.focus();
   }
 });
-searchPrevious.addEventListener('click', () => updateSearchMatches(-1));
-searchNext.addEventListener('click', () => updateSearchMatches(1));
-splitPopover.querySelectorAll<HTMLButtonElement>('[data-split-action]').forEach((button) => {
+searchPrevious.addEventListener('click', () => updateSearchMatches(-1, true));
+searchNext.addEventListener('click', () => updateSearchMatches(1, true));
+document.querySelectorAll<HTMLButtonElement>('[data-split-action]').forEach((button) => {
   button.addEventListener('click', () => {
     const workspace = activeWorkspace();
     const pane = activePane();
@@ -1439,7 +1623,7 @@ splitPopover.querySelectorAll<HTMLButtonElement>('[data-split-action]').forEach(
       splitPane(workspace, pane.id, 'horizontal');
     } else if (button.dataset.splitAction === 'down') {
       splitPane(workspace, pane.id, 'vertical');
-    } else {
+    } else if (button.dataset.splitAction === 'three') {
       threePaneLayout(workspace, pane.id);
     }
   });
@@ -1481,15 +1665,35 @@ window.addEventListener('resize', () => {
 
 window.addEventListener('pointerdown', (event) => {
   const target = event.target as HTMLElement;
-  if (!target.closest('.header-tools')) {
+  if (!target.closest('.header-tools, .search-panel')) {
     closeHeaderPopovers();
-  }
-  if (!target.closest('.pane-menu') && !target.closest('.pane-more')) {
-    hidePaneMenus();
   }
 });
 
 window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !settingsPopover.hidden) {
+    event.preventDefault();
+    closeHeaderPopovers();
+    settingsToggle.focus();
+    return;
+  }
+  const windowShortcut = desktopWindowShortcut(event);
+  if (windowShortcut) {
+    event.preventDefault();
+    if (event.repeat) {
+      return;
+    }
+    if (windowShortcut === 'new') {
+      newWindow.click();
+    } else if (windowShortcut === 'fullscreen') {
+      fullscreen.click();
+    } else {
+      closeHeaderPopovers();
+      activePane()?.terminal.focus();
+      runWindowAction(focusNextWindow(), 'Unable to switch windows');
+    }
+    return;
+  }
   if (isSearchShortcut(event)) {
     event.preventDefault();
     closeHeaderPopovers();
@@ -1515,6 +1719,14 @@ window.addEventListener('keydown', (event) => {
   }
 });
 
+window.addEventListener('storage', (event) => {
+  if (desktopWindow && event.key === SETTINGS_STORAGE_KEY) {
+    Object.assign(settings, loadSettings());
+    syncSettingsForm();
+    applySettings(false);
+  }
+});
+
 window.addEventListener('beforeunload', () => {
   for (const pane of panes.values()) {
     const socket = pane.socket;
@@ -1525,8 +1737,17 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
+setupTauriWindowControls();
 applyDocumentTheme();
 syncSettingsForm();
+installCommandComposer((command) => {
+  const pane = activePane();
+  if (!pane || !sendTerminalInput(pane, encodeTerminalInput(`${command}\r`))) {
+    showNotice('Unable to run command: terminal is disconnected or busy');
+    return false;
+  }
+  return true;
+});
 if (import.meta.env.MODE === 'functional') {
   Object.defineProperty(window, '__RTERM_FUNCTIONAL_SNAPSHOT__', {
     configurable: false,
@@ -1536,7 +1757,28 @@ if (import.meta.env.MODE === 'functional') {
   });
 }
 
-const firstWorkspace = createWorkspace();
-if (firstWorkspace) {
-  startWorkspace(firstWorkspace);
+async function initializeWorkspace(): Promise<void> {
+  const saved = desktopWindow
+    ? await invoke<WindowLayout | null>('load_terminal_layout').catch(() => null)
+    : null;
+  if (saved?.tabs.length) {
+    const restored = saved.tabs.map((tab) => createWorkspace(tab));
+    const selected = restored[saved.activeTab] ?? restored[0];
+    if (selected) {
+      setActiveWorkspace(selected.id);
+      for (const pane of panes.values()) {
+        connectPane(pane, false);
+      }
+      return;
+    }
+  }
+  const workspace = createWorkspace();
+  if (workspace) {
+    startWorkspace(workspace);
+  }
 }
+
+if (desktopWindow) {
+  newSessionButton.disabled = true;
+}
+void initializeWorkspace();

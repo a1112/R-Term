@@ -1,9 +1,11 @@
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -165,15 +167,43 @@ class RTermConsumerRehearsalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             repository, contract_path, refs = self.make_fixture(root)
-            for forbidden in ("../escape", "crates/rssh-app"):
+            for index, forbidden in enumerate((
+                "../escape",
+                "./",
+                "C:/escape",
+                "crates",
+                "crates/rssh-app",
+                "crates/RSSH-App",
+                "crates/rterm-app/src",
+            )):
                 contract = json.loads(contract_path.read_text(encoding="utf-8"))
                 contract["packages"][0]["path"] = forbidden
                 contract_path.write_text(json.dumps(contract), encoding="utf-8")
 
-                result = self.rehearse(repository, contract_path, refs, root / forbidden.replace("/", "_"))
+                result = self.rehearse(repository, contract_path, refs, root / f"forbidden-{index}")
 
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("refusing overlay path", result.stderr)
+
+    def test_overlay_rejects_a_linked_parent_before_removing_a_destination(self):
+        rehearsal = runpy.run_path(str(REHEARSAL))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            consumer = root / "consumer"
+            other = root / "other"
+            (source / "vendor" / "dep").mkdir(parents=True)
+            consumer.mkdir()
+            (other / "dep").mkdir(parents=True)
+            try:
+                (consumer / "vendor").symlink_to(other, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"directory links unavailable: {error}")
+
+            with patch("shutil.rmtree") as remove:
+                with self.assertRaisesRegex(rehearsal["RehearsalError"], "filesystem link"):
+                    rehearsal["overlay_paths"](source, consumer, ["vendor/dep"])
+                remove.assert_not_called()
 
 
 if __name__ == "__main__":

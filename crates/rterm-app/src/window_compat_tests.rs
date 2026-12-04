@@ -1,6 +1,6 @@
 macro_rules! quick_select_action_cases {
     () => {
-[
+        [
             (
                 "quickselect pattern ticket-[0-9]+",
                 WindowQuickSelectOptions {
@@ -823,7 +823,6 @@ macro_rules! sample_native_config_overrides {
         };
         snapshot.refresh_effective_config();
         snapshot
-
     }};
 }
 
@@ -1313,7 +1312,6 @@ macro_rules! sample_effective_config {
             show_tab_index_in_tab_bar: false,
             show_tabs_in_tab_bar: false,
         }
-
     }};
 }
 

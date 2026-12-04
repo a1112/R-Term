@@ -3,6 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{PaneId, TabId, WindowId, WorkspaceId};
 
+pub mod layout;
+
 const DEFAULT_WORKSPACE_NAME: &str = "default";
 const PANE_DIRECTION_LAYOUT_COLUMNS: i32 = 10_000;
 const PANE_DIRECTION_LAYOUT_ROWS: i32 = 10_000;
@@ -305,7 +307,7 @@ impl PaneReconnectSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct PaneReconnectSplit {
     pub source_pane_index: usize,
     pub direction: SplitDirection,
@@ -565,6 +567,11 @@ impl AppShell {
     #[must_use]
     pub fn pending_windows(&self) -> &[PendingWindow] {
         &self.pending_windows
+    }
+
+    /// Keep newly requested window IDs beyond the IDs owned by other shells.
+    pub fn reserve_window_ids_through(&mut self, last_window: WindowId) {
+        self.next_window_id = self.next_window_id.max(last_window.get().saturating_add(1));
     }
 
     pub fn take_next_pending_window(&mut self) -> Option<PendingWindow> {
@@ -2470,7 +2477,7 @@ impl Tab {
             return Err(AppShellError::CannotCloseLastPane);
         }
 
-        self.panes.remove(index);
+        let removed_split = self.panes.remove(index).split;
         self.pane_activation_order
             .retain(|candidate| *candidate != pane_id);
         if self.zoomed_pane_id == Some(pane_id) {
@@ -2480,6 +2487,25 @@ impl Tab {
             let next_index = index.saturating_sub(1).min(self.panes.len() - 1);
             self.set_active_pane(self.panes[next_index].id());
         }
+        // The most recent direct split is the removed leaf's sibling. Promote
+        // it into the vacant position and replay the older splits against it.
+        if let Some(promoted_index) = self.panes.iter().rposition(|pane| {
+            pane.split
+                .is_some_and(|split| split.source_pane == pane_id)
+        }) {
+            let mut promoted = self.panes.remove(promoted_index);
+            let promoted_id = promoted.id();
+            promoted.split = removed_split;
+            for pane in &mut self.panes {
+                if let Some(split) = pane.split.as_mut()
+                    && split.source_pane == pane_id
+                {
+                    split.source_pane = promoted_id;
+                }
+            }
+            self.panes.insert(index.min(self.panes.len()), promoted);
+        }
+        self.normalize_splits_after_pane_removal();
         Ok(())
     }
 
@@ -3111,7 +3137,8 @@ pub struct PaneSplit {
     pub source_size_delta: i16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SplitDirection {
     Left,
     Right,
@@ -4305,6 +4332,193 @@ mod tests {
         assert_eq!(shell.active_tab_id(), TabId::new(1));
         assert_eq!(shell.active_workspace().tabs().len(), 1);
         assert_eq!(shell.active_pane_id(), PaneId::new(1));
+    }
+
+    #[test]
+    fn close_split_parent_promotes_child_and_retains_reconnect_geometry() {
+        for direction in [
+            SplitDirection::Right,
+            SplitDirection::Left,
+            SplitDirection::Up,
+            SplitDirection::Down,
+        ] {
+            let mut shell = AppShell::new(PaneLaunch::local("pwsh"));
+            shell
+                .apply_action(AppAction::SplitPaneWithSize {
+                    pane: PaneId::new(1),
+                    direction,
+                    launch: None,
+                    source_size_delta: 7,
+                })
+                .unwrap();
+            let parent_split = shell.active_tab().panes()[1].split();
+            shell
+                .apply_action(AppAction::SplitPane {
+                    pane: PaneId::new(2),
+                    direction: SplitDirection::Down,
+                    launch: None,
+                })
+                .unwrap();
+            shell
+                .apply_action(AppAction::SetPaneZoomState {
+                    pane: PaneId::new(3),
+                    zoomed: true,
+                })
+                .unwrap();
+            let before = pane_layout_rects(shell.active_tab(), 120, 80);
+            shell
+                .apply_action(AppAction::ClosePane {
+                    pane: PaneId::new(2),
+                })
+                .unwrap();
+
+            assert_eq!(shell.pane_ids(), [PaneId::new(1), PaneId::new(3)]);
+            assert_eq!(shell.active_pane_id(), PaneId::new(3));
+            assert_eq!(shell.active_tab().zoomed_pane_id(), Some(PaneId::new(3)));
+            assert_eq!(shell.active_tab().panes()[1].split(), parent_split);
+            let after = pane_layout_rects(shell.active_tab(), 120, 80);
+            let old_left = before[&PaneId::new(1)];
+            let new_left = after[&PaneId::new(1)];
+            assert_eq!(
+                (new_left.row, new_left.column, new_left.rows, new_left.columns),
+                (old_left.row, old_left.column, old_left.rows, old_left.columns)
+            );
+            let old_child = before[&PaneId::new(3)];
+            let new_child = after[&PaneId::new(3)];
+            assert!(new_child.row <= old_child.row);
+            assert!(new_child.column <= old_child.column);
+            assert!(new_child.row + new_child.rows >= old_child.row + old_child.rows);
+            assert!(new_child.column + new_child.columns >= old_child.column + old_child.columns);
+
+            let snapshot = shell.tab_reconnect_snapshot(TabId::new(1)).unwrap();
+            let restored = shell.restore_tab_snapshot(snapshot.clone(), 1).unwrap();
+            assert_eq!(shell.tab_reconnect_snapshot(restored), Ok(snapshot));
+        }
+    }
+
+    #[test]
+    fn close_parent_with_multiple_splits_promotes_latest_child_and_keeps_other_branches() {
+        let mut shell = AppShell::new(PaneLaunch::local("pwsh"));
+        for (pane, direction) in [
+            (1, SplitDirection::Right),
+            (2, SplitDirection::Down),
+            (3, SplitDirection::Right),
+            (2, SplitDirection::Left),
+            (5, SplitDirection::Down),
+        ] {
+            shell
+                .apply_action(AppAction::SplitPane {
+                    pane: PaneId::new(pane),
+                    direction,
+                    launch: None,
+                })
+                .unwrap();
+        }
+        let before = pane_layout_rects(shell.active_tab(), 120, 80);
+        shell
+            .apply_action(AppAction::ClosePane {
+                pane: PaneId::new(2),
+            })
+            .unwrap();
+        assert_eq!(
+            shell.pane_ids(),
+            [1, 5, 3, 4, 6].map(PaneId::new)
+        );
+        assert_eq!(shell.active_pane_id(), PaneId::new(6));
+        let after = pane_layout_rects(shell.active_tab(), 120, 80);
+        for id in [1, 3, 4].map(PaneId::new) {
+            let old = before[&id];
+            let new = after[&id];
+            assert_eq!(
+                (new.row, new.column, new.rows, new.columns),
+                (old.row, old.column, old.rows, old.columns)
+            );
+        }
+        for id in [5, 6].map(PaneId::new) {
+            let old = before[&id];
+            let new = after[&id];
+            assert!(new.column <= old.column);
+            assert_eq!((new.row, new.rows), (old.row, old.rows));
+            assert!(new.column + new.columns >= old.column + old.columns);
+        }
+        let snapshot = shell.tab_reconnect_snapshot(TabId::new(1)).unwrap();
+        let restored = shell.restore_tab_snapshot(snapshot.clone(), 1).unwrap();
+        assert_eq!(shell.tab_reconnect_snapshot(restored), Ok(snapshot));
+    }
+
+    #[test]
+    fn close_root_promotes_latest_child_and_preserves_previous_focus_selection() {
+        let mut shell = AppShell::new(PaneLaunch::local("pwsh"));
+        for direction in [
+            SplitDirection::Right,
+            SplitDirection::Down,
+            SplitDirection::Left,
+        ] {
+            shell
+                .apply_action(AppAction::SplitPane {
+                    pane: PaneId::new(1),
+                    direction,
+                    launch: None,
+                })
+                .unwrap();
+        }
+        shell
+            .apply_action(AppAction::SetPaneZoomState {
+                pane: PaneId::new(1),
+                zoomed: true,
+            })
+            .unwrap();
+        let before = pane_layout_rects(shell.active_tab(), 120, 80);
+        shell
+            .apply_action(AppAction::ClosePane {
+                pane: PaneId::new(1),
+            })
+            .unwrap();
+        assert_eq!(shell.pane_ids(), [4, 2, 3].map(PaneId::new));
+        assert_eq!(shell.active_pane_id(), PaneId::new(2));
+        assert_eq!(shell.active_tab().zoomed_pane_id(), None);
+        assert_eq!(shell.active_tab().panes()[0].split(), None);
+        let after = pane_layout_rects(shell.active_tab(), 120, 80);
+        for id in [2, 3].map(PaneId::new) {
+            let old = before[&id];
+            let new = after[&id];
+            assert_eq!(
+                (new.row, new.column, new.rows, new.columns),
+                (old.row, old.column, old.rows, old.columns)
+            );
+        }
+        let snapshot = shell.tab_reconnect_snapshot(TabId::new(1)).unwrap();
+        let restored = shell.restore_tab_snapshot(snapshot.clone(), 1).unwrap();
+        assert_eq!(shell.tab_reconnect_snapshot(restored), Ok(snapshot));
+    }
+
+    #[test]
+    fn close_active_split_parent_keeps_previous_neighbor_focus() {
+        let mut shell = AppShell::new(PaneLaunch::local("pwsh"));
+        for (pane, direction) in [(1, SplitDirection::Right), (2, SplitDirection::Down)] {
+            shell
+                .apply_action(AppAction::SplitPane {
+                    pane: PaneId::new(pane),
+                    direction,
+                    launch: None,
+                })
+                .unwrap();
+        }
+        shell
+            .apply_action(AppAction::SetPaneZoomState {
+                pane: PaneId::new(2),
+                zoomed: true,
+            })
+            .unwrap();
+        shell
+            .apply_action(AppAction::ClosePane {
+                pane: PaneId::new(2),
+            })
+            .unwrap();
+        assert_eq!(shell.pane_ids(), [PaneId::new(1), PaneId::new(3)]);
+        assert_eq!(shell.active_pane_id(), PaneId::new(1));
+        assert_eq!(shell.active_tab().zoomed_pane_id(), None);
+        assert_eq!(pane_layout_rects(shell.active_tab(), 120, 80).len(), 2);
     }
 
     #[test]

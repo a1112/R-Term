@@ -171,7 +171,11 @@ impl WindowStateSnapshot {
 
     fn text_report(&self) -> String {
         let mut report = String::new();
-        let _ = writeln!(report, "R-Term state schema_version={}", self.schema_version);
+        let _ = writeln!(
+            report,
+            "R-Term state schema_version={}",
+            self.schema_version
+        );
         let _ = writeln!(
             report,
             "window id={} title={:?} active_workspace_id={} dimensions={}x{}",
@@ -254,12 +258,9 @@ impl WindowStateLaunch {
                 launch.args().to_vec(),
                 launch.cwd().or(default_cwd).map(str::to_owned),
             ),
-            PaneLaunchDomain::Ssh(ssh) => (
-                "ssh",
-                "ssh".to_owned(),
-                ssh.remote_command().to_vec(),
-                None,
-            ),
+            PaneLaunchDomain::Ssh(ssh) => {
+                ("ssh", "ssh".to_owned(), ssh.remote_command().to_vec(), None)
+            }
         };
         Self {
             domain: domain.to_owned(),

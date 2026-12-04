@@ -181,6 +181,8 @@ macro_rules! native_window_config_patch_values {
 #[cfg(test)]
 #[path = "window_config_tests.rs"]
 mod window_config_tests;
+#[path = "native_window_geometry.rs"]
+mod native_window_geometry;
 bind_native_config_projection!(
     NativeConfigSnapshot,
     native_config_overrides_from_wezterm_lua_config,
@@ -265,7 +267,7 @@ const MODERN_TAB_BAR_SIDE_INSET_COLUMNS: u16 = 2;
 const DOUBLE_CLICK_MAX_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_LEADER_TIMEOUT: Duration = Duration::from_millis(1_000);
 const DEFAULT_STATUS_UPDATE_INTERVAL: Duration = Duration::from_millis(1_000);
-const DEFAULT_MAX_FPS: usize = 60;
+const DEFAULT_MAX_FPS: usize = rterm_config::RenderConfig::DEFAULT_MAX_FPS as usize;
 const DEFAULT_ANIMATION_FPS: usize = 10;
 const DEFAULT_RENDER_FRONT_END: NativeRenderFrontEnd = NativeRenderFrontEnd::OpenGl;
 const DEFAULT_WEBGPU_POWER_PREFERENCE: NativeWebGpuPowerPreference =
@@ -343,8 +345,8 @@ const DEFAULT_TEXT_BLINK_RAPID_EASE_IN: NativeEasingFunction = NativeEasingFunct
 const DEFAULT_TEXT_BLINK_RAPID_EASE_OUT: NativeEasingFunction = NativeEasingFunction::Linear;
 const DEFAULT_RENDER_FOREGROUND_RGBA: [u8; 4] = [0xd8, 0xe2, 0xf0, 0xff];
 const DEFAULT_RENDER_BACKGROUND_RGBA: [u8; 4] = [0x0b, 0x12, 0x20, 0xff];
-const DEFAULT_WINDOW_CHROME_BORDER_RGBA: [u8; 4] = [0x47, 0x55, 0x69, 0xff];
-const DEFAULT_TAB_BAR_SEPARATOR_RGBA: [u8; 4] = [0x2b, 0x3b, 0x53, 0xff];
+const DEFAULT_WINDOW_CHROME_BORDER_RGBA: [u8; 4] = [0x35, 0x44, 0x49, 0xff];
+const DEFAULT_TAB_BAR_SEPARATOR_RGBA: [u8; 4] = [0x28, 0x33, 0x37, 0xff];
 const DEFAULT_FOREGROUND_COLOR: Color = Color::Rgb(0xd8, 0xe2, 0xf0);
 const DEFAULT_MODERN_WINDOW_BUTTON_FOREGROUND_COLOR: Color = Color::Rgb(0xf8, 0xfa, 0xfc);
 const DEFAULT_BACKGROUND_COLOR: Color = Color::Rgb(0x0b, 0x12, 0x20);
@@ -363,15 +365,10 @@ const LEGACY_TEST_CURSOR_FG_COLOR: Option<Color> = None;
 #[cfg(test)]
 const LEGACY_TEST_CURSOR_BG_COLOR: Color = LEGACY_TEST_FOREGROUND_COLOR;
 const DEFAULT_TAB_BAR_BACKGROUND_COLOR: Color = Color::Rgb(0x08, 0x0d, 0x18);
-// Keep the active tab on the concept's visible blue surface.  The tab-bar
-// background remains substantially darker, preserving a clear focus layer at
-// native terminal-cell scale.
-const DEFAULT_MODERN_ACTIVE_TAB_BACKGROUND: Color = Color::Rgb(0x1b, 0x2b, 0x44);
-const DEFAULT_MODERN_ACTIVE_TAB_UNDERLINE: Color = Color::Rgb(0x67, 0xe8, 0xf9);
+const DEFAULT_MODERN_ACTIVE_TAB_BACKGROUND: Color = Color::Rgb(0x20, 0x34, 0x2f);
+const DEFAULT_MODERN_ACTIVE_TAB_UNDERLINE: Color = Color::Rgb(0x75, 0xe1, 0xc1);
 const DEFAULT_TAB_BAR_ACTIVE_TAB_COLORS: NativeTabBarItemColors = NativeTabBarItemColors {
     fg_color: Some(Color::Rgb(0xf8, 0xfa, 0xfc)),
-    // Give the active surface a restrained blue lift so it separates from
-    // the tab strip without competing with the cyan focus accent.
     bg_color: Some(DEFAULT_MODERN_ACTIVE_TAB_BACKGROUND),
     intensity: Some(NativeFormatIntensity::Normal),
     underline: None,
@@ -395,7 +392,6 @@ const DEFAULT_TAB_BAR_INACTIVE_TAB_HOVER_COLORS: NativeTabBarItemColors = Native
     strikethrough: None,
 };
 const DEFAULT_TAB_BAR_NEW_TAB_COLORS: NativeTabBarItemColors = NativeTabBarItemColors {
-    // Keep the action legible without competing with the cyan focus accent.
     fg_color: Some(Color::Rgb(0xd8, 0xe2, 0xf0)),
     bg_color: Some(Color::Rgb(0x08, 0x0d, 0x18)),
     intensity: None,
@@ -611,9 +607,8 @@ const DEFAULT_WINDOW_DECORATIONS: NativeWindowDecorations = NativeWindowDecorati
 };
 #[cfg(target_os = "macos")]
 const DEFAULT_WINDOW_DECORATIONS: NativeWindowDecorations = NativeWindowDecorations {
-    // Keep AppKit's traffic-light controls and resize/shadow behavior, but
-    // extend the renderer into a transparent title bar so the tab strip is
-    // the only visible top-level chrome.
+    // Keep the titled AppKit frame and resize/shadow behavior while extending
+    // the renderer into the transparent title bar.
     title: true,
     resize: true,
     integrated_buttons: true,
@@ -745,8 +740,11 @@ pub fn run(options: &WindowOptions, composition: RuntimeComposition) -> Result<(
     app.event_proxy = Some(event_proxy);
     app.set_command_palette_frecency_path(default_command_palette_frecency_path());
     app.set_char_select_recently_used_path(default_char_select_recently_used_path());
-    let mut app = NativeWindowManager::new(app).with_config_lifecycle(lifecycle);
+    let mut app = NativeWindowManager::new(app)
+        .with_config_lifecycle(lifecycle)
+        .with_window_session(options);
 
+    let _geometry_flush = native_window_geometry::FlushOnExit;
     event_loop.run_app(&mut app)?;
     app.shutdown_runtime_owners();
     app.reap_retired_apps();
@@ -809,6 +807,7 @@ pub fn run_ssh_gui(
     let mut manager = NativeWindowManager::new(app)
         .with_config_lifecycle(lifecycle)
         .with_deferred_config();
+    let _geometry_flush = native_window_geometry::FlushOnExit;
     event_loop.run_app(&mut manager)?;
     if let Some(markers) = product_markers {
         manager.shutdown_runtime_owners();
@@ -835,6 +834,7 @@ fn configure_ssh_gui_initial_size(app: &mut NativeWindowApp, options: &SshOption
     };
     app.initial_cols = size.columns;
     app.initial_rows = size.rows;
+    app.startup.initial_size_override = Some(size);
     *app.runtime = TerminalRuntime::new(size);
     app.snapshot = terminal_runtime_snapshot(&app.runtime, PaneStableViewport::default());
     let frame_size = app.initial_frame_size();
@@ -7810,6 +7810,11 @@ include!("window_parts/part06b.rs");
 include!("window_parts/part07.rs");
 include!("window_parts/diagnostics.rs");
 include!("window_parts/part08.rs");
+include!("window_parts/native_window_geometry.rs");
+include!("window_parts/native_window_session.rs");
+include!("window_parts/native_window_events.rs");
+include!("window_parts/desktop_workspace.rs");
+include!("window_parts/native_display_refresh.rs");
 include!("window_parts/part09.rs");
 include!("window_parts/part10.rs");
 include!("window_parts/part11.rs");
@@ -7865,10 +7870,29 @@ mod ssh_gui_startup_contract_tests {
         assert_eq!(app.runtime.terminal().grid().size(), expected);
         assert_eq!(app.initial_cols, expected.columns);
         assert_eq!(app.initial_rows, expected.rows);
+        assert_eq!(app.startup.initial_size_override, Some(expected));
+        assert!(!app.restore_native_window_size());
         assert_eq!(
             app.initial_frame_size(),
             app.frame_size_for_terminal_size(expected)
         );
+    }
+
+    #[test]
+    fn ssh_gui_explicit_default_size_takes_precedence_over_saved_geometry() {
+        let options = gui_options_with_size(80, 24);
+        let mut app = NativeWindowApp::new_with_workspace_class_position_and_osc52_policy(
+            None,
+            options.osc52_policy,
+            PtyCommand::default_shell(),
+            None,
+            None,
+            None,
+        );
+        configure_ssh_gui_initial_size(&mut app, &options);
+        app.set_config_overrides(NativeConfigSnapshot::default());
+        assert_eq!(app.startup.initial_size_override, Some(TerminalSize::new(80, 24)));
+        assert!(!app.restore_native_window_size());
     }
 
     #[test]

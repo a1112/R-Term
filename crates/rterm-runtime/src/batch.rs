@@ -322,6 +322,9 @@ impl MailboxItem for PublishedEffect {
 pub struct PaneDrain {
     /// Latest replaceable presentation frame, if one was pending.
     pub frame: Option<PresentationFrame>,
+    /// All effects through this revision have been handed off. A completed
+    /// revision can carry effects without replacing the visible frame.
+    pub completed_revision: Option<RuntimeRevision>,
     /// Lossless effects in source order.
     pub effects: Vec<PublishedEffect>,
     /// Whether the host must schedule exactly one continuation turn.
@@ -359,10 +362,28 @@ struct PublicationCounters {
     parse_duration: Duration,
 }
 
+struct CompletedPublication {
+    revision: RuntimeRevision,
+    frame: Option<PresentationFrame>,
+}
+
+impl crate::CoalesceLatest for CompletedPublication {
+    fn coalesce_replaced(&mut self, replaced: Self) {
+        if let Some(previous) = replaced.frame {
+            if let Some(current) = &mut self.frame {
+                crate::CoalesceLatest::coalesce_replaced(current, previous);
+            } else {
+                self.frame = Some(previous);
+            }
+        }
+    }
+}
+
 pub(crate) struct PanePublication {
-    latest: LatestSlot<PresentationFrame>,
+    latest: LatestSlot<CompletedPublication>,
     effect_sender: MailboxSender<PublishedEffect>,
     effect_receiver: Mutex<MailboxReceiver<PublishedEffect>>,
+    handoff: Mutex<()>,
     counters: Mutex<PublicationCounters>,
 }
 
@@ -373,6 +394,7 @@ impl PanePublication {
             latest: LatestSlot::new(),
             effect_sender,
             effect_receiver: Mutex::new(effect_receiver),
+            handoff: Mutex::new(()),
             counters: Mutex::new(PublicationCounters::default()),
         }
     }
@@ -381,60 +403,72 @@ impl PanePublication {
         &self,
         frame: PresentationFrame,
         effects: impl IntoIterator<Item = PublishedEffect>,
+        wake: impl FnMut() -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        self.record_source_batch(frame.metrics, true);
+        self.complete(
+            CompletedPublication {
+                revision: frame.revision,
+                frame: Some(frame),
+            },
+            effects,
+            wake,
+        )
+    }
+
+    pub(crate) fn publish_effects(
+        &self,
+        revision: RuntimeRevision,
+        metrics: RuntimeBatchMetrics,
+        effects: impl IntoIterator<Item = PublishedEffect>,
+        wake: impl FnMut() -> Result<(), ()>,
+    ) -> Result<(), ()> {
+        self.record_source_batch(metrics, true);
+        self.complete(
+            CompletedPublication { revision, frame: None },
+            effects,
+            wake,
+        )
+    }
+
+    fn complete(
+        &self,
+        publication: CompletedPublication,
+        effects: impl IntoIterator<Item = PublishedEffect>,
         mut wake: impl FnMut() -> Result<(), ()>,
     ) -> Result<(), ()> {
-        let mut frame = Some(frame);
         for effect in effects {
             match self.effect_sender.try_send(effect) {
-                Ok(()) => {
-                    if frame.is_none() {
-                        self.wake_if_needed(self.latest.signal_work(), &mut wake)?;
-                    }
-                }
+                Ok(()) => {}
                 Err(TrySendError::Full { item, .. }) => {
-                    if let Some(frame) = frame.take() {
-                        self.publish_frame(frame, &mut wake)?;
-                    }
+                    self.wake_if_needed(self.latest.signal_work(), &mut wake)?;
                     self.effect_sender.send(item).map_err(|_| ())?;
                     self.wake_if_needed(self.latest.signal_work(), &mut wake)?;
                 }
                 Err(TrySendError::Closed(_) | TrySendError::Oversize { .. }) => return Err(()),
             }
         }
-        if let Some(frame) = frame {
-            self.publish_frame(frame, &mut wake)?;
-        }
-        Ok(())
+        // An effect send may block under backpressure. Announce the completed
+        // revision only after all of its effects have reached the mailbox.
+        let action = {
+            let _handoff = self.handoff.lock().unwrap_or_else(PoisonError::into_inner);
+            self.latest.publish(publication)
+        };
+        self.wake_if_needed(action, &mut wake)
     }
 
-    fn publish_frame(
-        &self,
-        frame: PresentationFrame,
-        wake: &mut impl FnMut() -> Result<(), ()>,
-    ) -> Result<(), ()> {
-        let metrics = frame.metrics;
-        {
-            let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-            counters.batches = counters.batches.saturating_add(1);
-            counters.source_bytes = counters
-                .source_bytes
-                .saturating_add(metrics.transport_bytes as u64);
-            counters.source_items = counters
-                .source_items
-                .saturating_add(u64::from(metrics.coalesced_reads));
-            counters.max_batch_bytes = counters.max_batch_bytes.max(metrics.transport_bytes);
-            counters.max_batch_items = counters
-                .max_batch_items
-                .max(metrics.coalesced_reads as usize);
-            counters.parse_duration = counters
-                .parse_duration
-                .saturating_add(metrics.parse_duration);
-        }
-        let action = self.latest.publish(frame);
-        self.wake_if_needed(action, wake)
+    pub(crate) fn record_source_batch(&self, metrics: RuntimeBatchMetrics, published: bool) {
+        let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        counters.batches = counters.batches.saturating_add(u64::from(published));
+        counters.source_bytes = counters.source_bytes.saturating_add(metrics.transport_bytes as u64);
+        counters.source_items = counters.source_items.saturating_add(u64::from(metrics.coalesced_reads));
+        counters.max_batch_bytes = counters.max_batch_bytes.max(metrics.transport_bytes);
+        counters.max_batch_items = counters.max_batch_items.max(metrics.coalesced_reads as usize);
+        counters.parse_duration = counters.parse_duration.saturating_add(metrics.parse_duration);
     }
 
     pub(crate) fn drain(&self, max_effects: usize) -> PaneDrain {
+        let _handoff = self.handoff.lock().unwrap_or_else(PoisonError::into_inner);
         let mut effects = Vec::new();
         let mut receiver = self
             .effect_receiver
@@ -448,14 +482,14 @@ impl PanePublication {
         }
         let work_remains = receiver.metrics().queued_items > 0;
         drop(receiver);
-        // A latest frame may carry a newer revision than lossless effects
-        // still waiting in the bounded mailbox. Keep it in the replaceable
-        // slot until those effects are drained so hosts never observe the
-        // future frame first and reject the older effects as stale.
-        let frame = (!work_remains).then(|| self.latest.take()).flatten();
+        // Serialize this empty-mailbox check with publication of a newer
+        // revision. Effects for a future revision can still enqueue while we
+        // hold the gate, but its completion marker cannot overtake them.
+        let publication = (!work_remains).then(|| self.latest.take()).flatten();
         let continuation = self.latest.complete_wake(work_remains) == DrainCompletion::Continue;
         PaneDrain {
-            frame,
+            completed_revision: publication.as_ref().map(|value| value.revision),
+            frame: publication.and_then(|value| value.frame),
             effects,
             continuation,
         }

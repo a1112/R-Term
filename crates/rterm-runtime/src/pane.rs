@@ -444,6 +444,8 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
     let (mut revision, mut next_effect_sequence) = initial_sequences();
     let (mut pending_message, mut observed_exit) = (None, None);
     let mut batch_bytes = Vec::with_capacity(config.batch_policy.max_bytes());
+    let mut committed = Arc::new(runtime.terminal().clone());
+    let mut repaint_after_sync_resize = false;
     if send_notice(notices, notice_waker, PaneNotice::Ready(token)).is_err() {
         accepting.store(false, Ordering::Release);
         let _ = interrupt.interrupt();
@@ -466,8 +468,25 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
             }
             PaneMessage::Resize(new_size) => control.resize(new_size).and_then(|()| {
                 let (_, delta) = runtime.resize_into(new_size, &mut buffers);
-                let (snapshot, state, metrics) =
-                    capture_presentation(&runtime, clock, RuntimeBatchMetrics::default());
+                let synchronized = runtime.synchronized_output();
+                let (presentation, metrics) = capture_presentation(
+                    clock,
+                    RuntimeBatchMetrics::default(),
+                    || {
+                        if synchronized {
+                            let mut resized = (*committed).clone();
+                            resized.resize(new_size);
+                            Arc::new(resized)
+                        } else {
+                            Arc::new(runtime.terminal().clone())
+                        }
+                    },
+                    synchronized,
+                );
+                // Resize drained the live grid's damage before exposing the
+                // resized committed frame. Release must repaint the live grid.
+                repaint_after_sync_resize |= synchronized;
+                committed = Arc::clone(&presentation.snapshot);
                 DeltaPublisher {
                     token,
                     writer: &mut writer,
@@ -477,7 +496,7 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
                     next_effect_sequence: &mut next_effect_sequence,
                     capture_visible_output: config.capture_visible_output,
                 }
-                .publish(revision, delta, snapshot, state, metrics, true)?;
+                .publish(revision, delta, Some(presentation), metrics, true)?;
                 revision = next_revision(revision)?;
                 Ok(())
             }),
@@ -491,11 +510,53 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
                     clock,
                 );
                 let parse_started = clock.now();
-                let delta = runtime.feed_into(&batch_bytes, &mut buffers);
+                let (delta, boundary) =
+                    runtime.feed_into_with_committed_snapshot(&batch_bytes, &mut buffers);
                 let mut batch_metrics = batch_metrics;
                 batch_metrics.parse_duration = clock.now().saturating_duration_since(parse_started);
-                let (snapshot, state, batch_metrics) =
-                    capture_presentation(&runtime, clock, batch_metrics);
+                let synchronized = runtime.synchronized_output();
+                let has_boundary = boundary.is_some();
+                let released = !synchronized || has_boundary;
+                let resized_then_released = released && std::mem::take(&mut repaint_after_sync_resize);
+                let metadata_while_held = synchronized && !delta.metadata().is_empty();
+                let presentation = if released || metadata_while_held {
+                    let (presentation, metrics) = capture_presentation(
+                        clock,
+                        batch_metrics,
+                        || {
+                            let mut snapshot = if let Some(snapshot) = boundary {
+                                snapshot
+                            } else if synchronized {
+                                Arc::clone(&committed)
+                            } else {
+                                Arc::new(runtime.terminal().clone())
+                            };
+                            if metadata_while_held {
+                                // Preserve OSC metadata without exposing the held grid.
+                                Arc::make_mut(&mut snapshot)
+                                    .copy_presentation_metadata_from(runtime.terminal());
+                            }
+                            snapshot
+                        },
+                        has_boundary || resized_then_released,
+                    );
+                    batch_metrics = metrics;
+                    Some(presentation)
+                } else {
+                    None
+                };
+                if let Some(presentation) = &presentation {
+                    committed = Arc::clone(&presentation.snapshot);
+                }
+                #[cfg(feature = "frame-trace")]
+                if let Some(presentation) = &presentation
+                    && (!delta.damage().is_empty() || presentation.full_repaint)
+                {
+                    crate::frame_trace::record(
+                        "runtime_ready", &presentation.snapshot,
+                        batch_metrics.parse_duration + batch_metrics.snapshot_duration,
+                    );
+                }
                 DeltaPublisher {
                     token,
                     writer: &mut writer,
@@ -505,9 +566,11 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
                     next_effect_sequence: &mut next_effect_sequence,
                     capture_visible_output: config.capture_visible_output,
                 }
-                .publish(revision, delta, snapshot, state, batch_metrics, true)
-                .and_then(|()| {
-                    revision = next_revision(revision)?;
+                .publish(revision, delta, presentation, batch_metrics, true)
+                .and_then(|published| {
+                    if published {
+                        revision = next_revision(revision)?;
+                    }
                     Ok(())
                 })
             }
@@ -523,8 +586,14 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
     let _ = interrupt.interrupt();
     let _ = control.begin_close();
     let delta = runtime.finish_into(&mut buffers);
-    let (snapshot, state, metrics) =
-        capture_presentation(&runtime, clock, RuntimeBatchMetrics::default());
+    let held_change = repaint_after_sync_resize
+        || runtime.terminal().current_seqno() != committed.current_seqno();
+    let (presentation, metrics) = capture_presentation(
+        clock,
+        RuntimeBatchMetrics::default(),
+        || Arc::new(runtime.terminal().clone()),
+        held_change,
+    );
     let _ = DeltaPublisher {
         token,
         writer: &mut writer,
@@ -534,7 +603,7 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
         next_effect_sequence: &mut next_effect_sequence,
         capture_visible_output: config.capture_visible_output,
     }
-    .publish(revision, delta, snapshot, state, metrics, false);
+    .publish(revision, delta, Some(presentation), metrics, false);
     let _ = reader_join.join();
     let exit = observed_exit.or_else(|| control.poll_exit().ok().flatten());
     let _ = send_notice(
@@ -559,11 +628,10 @@ impl<W: Write> DeltaPublisher<'_, W> {
         &mut self,
         revision: RuntimeRevision,
         delta: crate::RuntimeDelta<'_>,
-        snapshot: Arc<Terminal>,
-        state: TerminalStateSummary,
+        presentation: Option<CapturedPresentation>,
         metrics: RuntimeBatchMetrics,
         always_publish: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let transport_result = write_transport_effects(
             delta,
             self.writer,
@@ -580,37 +648,44 @@ impl<W: Write> DeltaPublisher<'_, W> {
             self.next_effect_sequence,
             self.capture_visible_output,
         )?;
-        let should_publish = always_publish
-            || delta.snapshot_changed()
-            || !damage.is_empty()
+        let wake = || {
+            send_notice(self.notices, self.notice_waker, PaneNotice::Wake(self.token))
+                .map_err(|_| ())
+        };
+        let changed = delta.snapshot_changed() || !damage.is_empty();
+        let should_present = always_publish
+            || changed
             || metadata != PaneMetadataDelta::default()
             || !effects.is_empty();
-        if !should_publish {
-            return transport_result;
-        }
-        let frame = PresentationFrame {
-            pane: self.token,
-            revision,
-            snapshot,
-            state,
-            snapshot_changed: delta.snapshot_changed(),
-            full_repaint: false,
-            damage,
-            metadata,
-            metrics,
+        let publish_result = match presentation {
+            Some(presentation) if should_present || presentation.full_repaint => self.publication.publish(
+                PresentationFrame {
+                    pane: self.token,
+                    revision,
+                    snapshot: presentation.snapshot,
+                    state: presentation.state,
+                    snapshot_changed: delta.snapshot_changed() || presentation.full_repaint,
+                    full_repaint: presentation.full_repaint,
+                    damage,
+                    metadata,
+                    metrics,
+                },
+                effects,
+                wake,
+            ),
+            _ if !effects.is_empty() => {
+                self.publication.publish_effects(revision, metrics, effects, wake)
+            }
+            _ => {
+                if metrics.transport_bytes != 0 {
+                    self.publication.record_source_batch(metrics, false);
+                }
+                return transport_result.map(|()| false);
+            }
         };
-        let publish_result = self
-            .publication
-            .publish(frame, effects, || {
-                send_notice(
-                    self.notices,
-                    self.notice_waker,
-                    PaneNotice::Wake(self.token),
-                )
-                .map_err(|_| ())
-            })
-            .map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe));
-        transport_result.and(publish_result)
+        transport_result.and(
+            publish_result.map(|()| true).map_err(|()| io::ErrorKind::BrokenPipe.into()),
+        )
     }
 }
 
@@ -624,16 +699,26 @@ fn send_notice(
     Ok(())
 }
 
+struct CapturedPresentation {
+    snapshot: Arc<Terminal>,
+    state: TerminalStateSummary,
+    full_repaint: bool,
+}
+
 fn capture_presentation<C: Clock>(
-    runtime: &TerminalRuntime,
     clock: &C,
     mut metrics: RuntimeBatchMetrics,
-) -> (Arc<Terminal>, TerminalStateSummary, RuntimeBatchMetrics) {
+    snapshot: impl FnOnce() -> Arc<Terminal>,
+    full_repaint: bool,
+) -> (CapturedPresentation, RuntimeBatchMetrics) {
     let started = clock.now();
-    let snapshot = Arc::new(runtime.terminal().clone());
+    let snapshot = snapshot();
     let state = TerminalStateSummary::capture_terminal(&snapshot);
     metrics.snapshot_duration = clock.now().saturating_duration_since(started);
-    (snapshot, state, metrics)
+    (
+        CapturedPresentation { snapshot, state, full_repaint },
+        metrics,
+    )
 }
 
 fn collect_output_batch<C: Clock>(

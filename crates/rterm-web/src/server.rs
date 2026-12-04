@@ -11,6 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
+    serve::ListenerExt,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
@@ -34,6 +35,9 @@ const BOOTSTRAP_TTL: Duration = Duration::from_secs(60);
 const SESSION_ID_BYTES: usize = 16;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const OUTPUT_BATCH_DELAY: Duration = Duration::from_millis(1);
+const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
+const SYNCHRONIZED_OUTPUT_END: &[u8] = b"\x1b[?2026l";
 const COOKIE_NAME: &str = "rterm_web_auth";
 const CSP: &str = "default-src 'self'; connect-src 'self' ws: wss:; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -199,6 +203,10 @@ impl WebServer {
         let auth = self.state.auth.clone();
         let router = app_router(self.state);
         let listener = self.listener;
+        let listener = listener.tap_io(|stream| {
+            // PTY output and keystrokes should not wait for TCP's delayed ACK timer.
+            let _ = stream.set_nodelay(true);
+        });
         let result = axum::serve(listener, router)
             .with_graceful_shutdown(shutdown)
             .await
@@ -350,7 +358,7 @@ async fn handle_socket(
         }
     };
     let initial_directory = std::env::current_dir().ok();
-    let mut command = PtyCommand::default_shell();
+    let mut command = PtyCommand::default_shell().with_zsh_syntax_highlighting();
     if let Some(directory) = &initial_directory {
         command = command.with_cwd(directory);
     }
@@ -389,11 +397,19 @@ async fn handle_socket(
     }
 
     let mut closing = false;
+    let mut pending_event = None;
     loop {
         tokio::select! {
-            event = session.events().recv() => {
+            event = async {
+                match pending_event.take() {
+                    Some(event) => Some(event),
+                    None => session.events().recv().await,
+                }
+            } => {
                 match event {
                     Some(SessionEvent::Output(bytes)) => {
+                        let (bytes, next_event) = batch_output(bytes, session.events()).await;
+                        pending_event = next_event;
                         if send_socket_message(
                             &mut socket,
                             axum::extract::ws::Message::Binary(bytes.into()),
@@ -504,6 +520,25 @@ async fn handle_socket(
             }
         }
     }
+}
+
+// A macOS PTY commonly returns 1 KiB at a time even when a producer writes a
+// full screen. Combining adjacent reads limits WebSocket and WebKit message
+// overhead while keeping a fixed latency bound for interactive output.
+async fn batch_output(
+    mut bytes: Vec<u8>,
+    events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+) -> (Vec<u8>, Option<SessionEvent>) {
+    let deadline = time::Instant::now() + OUTPUT_BATCH_DELAY;
+    // The closing sequence may span PTY reads, so check the assembled output.
+    while bytes.len() < OUTPUT_BATCH_BYTES && !bytes.ends_with(SYNCHRONIZED_OUTPUT_END) {
+        match time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(SessionEvent::Output(next))) => bytes.extend_from_slice(&next),
+            Ok(Some(event)) => return (bytes, Some(event)),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (bytes, None)
 }
 
 #[derive(Debug)]
@@ -753,11 +788,137 @@ mod tests {
     };
 
     use super::{
-        AuthState, WebAppState, WebServer, WebServerConfig, constant_time_equal, cookie_matches,
-        error_response, harden_bootstrap_response, host_for_address, validate_open,
-        websocket_authenticated,
+        AuthState, OUTPUT_BATCH_BYTES, SYNCHRONIZED_OUTPUT_END, WebAppState, WebServer,
+        WebServerConfig, batch_output, constant_time_equal, cookie_matches, error_response,
+        harden_bootstrap_response, host_for_address, validate_open, websocket_authenticated,
     };
     use crate::protocol::TerminalDimensions;
+    use crate::session::SessionEvent;
+
+    #[tokio::test]
+    async fn output_batch_flushes_at_each_split_synchronized_frame_end() {
+        use std::task::Poll;
+
+        for split in 0..=SYNCHRONIZED_OUTPUT_END.len() {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+            if split < SYNCHRONIZED_OUTPUT_END.len() {
+                sender
+                    .try_send(SessionEvent::Output(
+                        SYNCHRONIZED_OUTPUT_END[split..].to_vec(),
+                    ))
+                    .unwrap();
+            }
+            sender
+                .try_send(SessionEvent::Error {
+                    code: "AFTER_FRAME",
+                    message: "test",
+                    fatal: false,
+                })
+                .unwrap();
+            let mut first = b"frame".to_vec();
+            first.extend_from_slice(&SYNCHRONIZED_OUTPUT_END[..split]);
+            let result = {
+                let batch = batch_output(first, &mut receiver);
+                tokio::pin!(batch);
+                futures_util::poll!(batch)
+            };
+            let Poll::Ready((bytes, pending)) = result else {
+                panic!("a complete synchronized frame must flush immediately");
+            };
+            let mut expected = b"frame".to_vec();
+            expected.extend_from_slice(SYNCHRONIZED_OUTPUT_END);
+            assert_eq!(bytes, expected, "split at {split}");
+            assert!(pending.is_none(), "split at {split}");
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(SessionEvent::Error {
+                    code: "AFTER_FRAME",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn output_batch_keeps_coalescing_after_partial_or_embedded_end_sequence() {
+        for bytes in [b"ordinary\x1b[?2026".as_slice(), b"\x1b[?2026lmore"] {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+            sender
+                .try_send(SessionEvent::Output(b"tail".to_vec()))
+                .unwrap();
+            sender
+                .try_send(SessionEvent::Error {
+                    code: "AFTER_OUTPUT",
+                    message: "test",
+                    fatal: false,
+                })
+                .unwrap();
+
+            let (combined, pending) = batch_output(bytes.to_vec(), &mut receiver).await;
+            let mut expected = bytes.to_vec();
+            expected.extend_from_slice(b"tail");
+            assert_eq!(combined, expected);
+            assert!(matches!(
+                pending,
+                Some(SessionEvent::Error {
+                    code: "AFTER_OUTPUT",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn output_batch_preserves_bytes_and_control_event_order() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        sender
+            .send(SessionEvent::Output(b"second".to_vec()))
+            .await
+            .unwrap();
+        sender
+            .send(SessionEvent::Error {
+                code: "TEST",
+                message: "test",
+                fatal: false,
+            })
+            .await
+            .unwrap();
+        sender
+            .send(SessionEvent::Output(b"third".to_vec()))
+            .await
+            .unwrap();
+
+        let (bytes, pending) = batch_output(b"first".to_vec(), &mut receiver).await;
+        assert_eq!(bytes, b"firstsecond");
+        assert!(matches!(
+            pending,
+            Some(SessionEvent::Error { code: "TEST", .. })
+        ));
+        assert!(
+            matches!(receiver.recv().await, Some(SessionEvent::Output(bytes)) if bytes == b"third")
+        );
+    }
+
+    #[tokio::test]
+    async fn output_batch_stays_bounded_and_keeps_following_bytes() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        for byte in 1..=9 {
+            sender
+                .send(SessionEvent::Output(vec![byte; 8192]))
+                .await
+                .unwrap();
+        }
+
+        let (bytes, pending) = batch_output(vec![0; 8192], &mut receiver).await;
+        assert_eq!(bytes.len(), OUTPUT_BATCH_BYTES);
+        assert!(pending.is_none());
+        for (index, chunk) in bytes.chunks(8192).enumerate() {
+            assert!(chunk.iter().all(|byte| usize::from(*byte) == index));
+        }
+        assert!(
+            matches!(receiver.recv().await, Some(SessionEvent::Output(bytes)) if bytes == vec![8; 8192])
+        );
+    }
 
     fn state() -> WebAppState {
         let auth = Arc::new(AuthState::new(

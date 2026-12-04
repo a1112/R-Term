@@ -3544,6 +3544,21 @@ impl Terminal {
         &self.user_vars
     }
 
+    /// Copies presentation metadata while retaining this terminal's rendered
+    /// content, cursor, modes, and pending metadata change markers.
+    ///
+    /// This allows a committed display snapshot to reflect metadata observed
+    /// while the working terminal is holding a synchronized screen update.
+    pub fn copy_presentation_metadata_from(&mut self, other: &Self) {
+        self.title.clone_from(&other.title);
+        self.icon_title.clone_from(&other.icon_title);
+        self.window_title.clone_from(&other.window_title);
+        self.current_working_dir
+            .clone_from(&other.current_working_dir);
+        self.badge_format.clone_from(&other.badge_format);
+        self.user_vars.clone_from(&other.user_vars);
+    }
+
     #[must_use]
     pub fn pending_metadata_changes(&self) -> TerminalMetadataChanges<'_> {
         TerminalMetadataChanges {
@@ -9213,6 +9228,78 @@ mod stable_row_tests {
     }
 
     const HIGH_BYTE_KITTY_IMAGE_ID: u32 = 0x0200_001e;
+
+    #[test]
+    fn copied_presentation_metadata_preserves_screen_cursor_and_pending_changes() {
+        let size = TerminalSize::new(20, 2);
+        let mut displayed = Terminal::new(size);
+        displayed.feed(b"visible\x1b[2;5H\x1b[?25l\x1b[?5h");
+        displayed.clear_pending_metadata_changes();
+        displayed.feed(b"\x1b]2;old-title\x07");
+        let previous_cells = displayed.grid().row(0).unwrap().cells().to_vec();
+        let previous_cursor = displayed.cursor();
+        let previous_sequence = displayed.current_seqno();
+        let previous_damage = displayed.take_damage();
+        let previous_changes = displayed.pending_metadata_changes();
+        let previous_pending = (
+            previous_changes.title(),
+            previous_changes.current_working_dir(),
+            previous_changes.badge_format(),
+            previous_changes.user_vars().to_vec(),
+        );
+
+        let mut working = Terminal::new(size);
+        working.feed(
+            b"\x1b]0;base\x07\x1b]1;new-icon\x07\x1b]2;new-window\x07\
+              \x1b]7;file:///tmp/new\x07\x1b]1337;SetUserVar=BRANCH=bmV3\x07\
+              \x1b]1337;SetBadgeFormat=YmFkZ2U=\x07hidden",
+        );
+        displayed.copy_presentation_metadata_from(&working);
+
+        assert_eq!(displayed.title(), Some("new-window"));
+        assert_eq!(displayed.icon_title(), Some("new-icon"));
+        assert_eq!(displayed.window_title(), Some("new-window"));
+        assert_eq!(displayed.current_working_dir(), Some("file:///tmp/new"));
+        assert_eq!(displayed.badge_format(), Some("badge"));
+        assert_eq!(
+            displayed.user_vars().get("BRANCH").map(String::as_str),
+            Some("new")
+        );
+        assert_eq!(displayed.grid().row(0).unwrap().cells(), previous_cells);
+        assert_eq!(displayed.cursor(), previous_cursor);
+        assert!(!displayed.cursor_visible());
+        assert!(displayed.screen_reverse_video());
+        assert_eq!(displayed.current_seqno(), previous_sequence);
+        assert!(displayed.take_damage().is_empty());
+        assert!(!previous_damage.is_empty());
+        let changes = displayed.pending_metadata_changes();
+        assert_eq!(
+            (
+                changes.title(),
+                changes.current_working_dir(),
+                changes.badge_format(),
+                changes.user_vars()
+            ),
+            (
+                previous_pending.0,
+                previous_pending.1,
+                previous_pending.2,
+                previous_pending.3.as_slice()
+            )
+        );
+
+        displayed.copy_presentation_metadata_from(&Terminal::new(size));
+        assert_eq!(displayed.title(), None);
+        assert_eq!(displayed.icon_title(), None);
+        assert_eq!(displayed.window_title(), None);
+        assert_eq!(displayed.current_working_dir(), None);
+        assert_eq!(displayed.badge_format(), None);
+        assert!(displayed.user_vars().is_empty());
+        assert_eq!(displayed.grid().row(0).unwrap().cells(), previous_cells);
+        assert_eq!(displayed.cursor(), previous_cursor);
+        assert_eq!(displayed.current_seqno(), previous_sequence);
+        assert!(displayed.pending_metadata_changes().title());
+    }
 
     #[test]
     fn terminal_preserves_decomposed_grapheme_across_feed_calls() {

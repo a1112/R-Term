@@ -426,6 +426,8 @@ impl NativeWindowApp {
         self.apply_palette_config_overrides(overrides);
         self.apply_launch_domain_config_overrides(overrides);
         self.apply_protocol_config_overrides(overrides);
+        #[cfg(target_os = "macos")]
+        self.reconcile_desktop_workspace();
         let palette = self.native_resolved_palette();
         if palette.terminal_line_palette() != previous_terminal_line_palette {
             self.runtime.mark_all_lines_changed();
@@ -553,14 +555,10 @@ fn apply_core_config_overrides(&mut self, overrides: &Arc<NativeConfigSnapshot>)
         self.font_fallbacks = overrides.font_fallbacks.clone().unwrap_or_default();
         self.font_attributes = overrides.font_attributes.clone().unwrap_or_default();
         self.font_rules = overrides.font_rules.clone().unwrap_or_default();
-        self.font_size = overrides.font_size.unwrap_or(if self.modern_tab_bar_brand {
-            MODERN_DEFAULT_FONT_SIZE
-        } else {
-            DEFAULT_FONT_SIZE
-        });
+        self.font_size = overrides.font_size.unwrap_or_else(|| self.default_window_font_size());
         self.cell_width = overrides.cell_width.unwrap_or(DEFAULT_CELL_WIDTH);
         self.cell_widths = overrides.cell_widths.clone().unwrap_or_default();
-        self.line_height = overrides.line_height.unwrap_or(DEFAULT_LINE_HEIGHT);
+        self.line_height = overrides.line_height.unwrap_or_else(|| self.default_window_line_height());
         self.font_antialias = overrides.font_antialias.unwrap_or(DEFAULT_FONT_ANTIALIAS);
         self.font_hinting = overrides.font_hinting.unwrap_or(DEFAULT_FONT_HINTING);
         self.font_rasterizer = overrides.font_rasterizer.unwrap_or(DEFAULT_FONT_RASTERIZER);
@@ -796,6 +794,47 @@ fn apply_core_config_overrides(&mut self, overrides: &Arc<NativeConfigSnapshot>)
         self.launcher_label_fg = overrides.launcher_label_fg;
     }
 
+    fn apply_terminal_base_colors(&mut self, overrides: &NativeConfigSnapshot) {
+        #[cfg(test)]
+        let default_foreground = if self.legacy_test_geometry {
+            LEGACY_TEST_FOREGROUND_COLOR
+        } else {
+            DEFAULT_FOREGROUND_COLOR
+        };
+        #[cfg(not(test))]
+        let default_foreground = DEFAULT_FOREGROUND_COLOR;
+        #[cfg(test)]
+        let default_background = if self.legacy_test_geometry {
+            LEGACY_TEST_BACKGROUND_COLOR
+        } else {
+            DEFAULT_BACKGROUND_COLOR
+        };
+        #[cfg(not(test))]
+        let default_background = DEFAULT_BACKGROUND_COLOR;
+        self.ansi_palette = overrides.ansi_palette.or_else(|| {
+            (self.has_desktop_workspace() && overrides.color_scheme.is_none() && overrides.colors.is_none())
+                .then_some(DESKTOP_DARK_ANSI)
+        });
+        self.renderer.set_ansi_palette(self.ansi_palette.map(native_ansi_palette_to_rgba));
+        let (default_foreground, default_background) = if self.has_desktop_workspace() {
+            (Color::Rgb(0xd6, 0xde, 0xeb), Color::Rgb(0x0d, 0x11, 0x17))
+        } else { (default_foreground, default_background) };
+        self.foreground_color = overrides
+            .foreground_color
+            .unwrap_or(default_foreground);
+        self.renderer.set_default_foreground(color_to_rgba(
+            self.foreground_color,
+            DEFAULT_RENDER_FOREGROUND_RGBA,
+        ));
+        self.background_color = overrides
+            .background_color
+            .unwrap_or(default_background);
+        self.renderer.set_default_background(color_to_rgba(
+            self.background_color,
+            DEFAULT_RENDER_BACKGROUND_RGBA,
+        ));
+    }
+
     #[expect(
     clippy::too_many_lines,
     reason = "the compatibility reducer remains linear to preserve evaluation and precedence order"
@@ -820,39 +859,7 @@ fn apply_palette_config_overrides(&mut self, overrides: &Arc<NativeConfigSnapsho
         self.color_scheme.clone_from(&overrides.color_scheme);
         self.color_scheme_dirs = overrides.color_scheme_dirs.clone().unwrap_or_default();
         self.color_schemes = overrides.color_schemes.clone().unwrap_or_default();
-        #[cfg(test)]
-        let default_foreground = if self.legacy_test_geometry {
-            LEGACY_TEST_FOREGROUND_COLOR
-        } else {
-            DEFAULT_FOREGROUND_COLOR
-        };
-        #[cfg(not(test))]
-        let default_foreground = DEFAULT_FOREGROUND_COLOR;
-        #[cfg(test)]
-        let default_background = if self.legacy_test_geometry {
-            LEGACY_TEST_BACKGROUND_COLOR
-        } else {
-            DEFAULT_BACKGROUND_COLOR
-        };
-        #[cfg(not(test))]
-        let default_background = DEFAULT_BACKGROUND_COLOR;
-        self.foreground_color = overrides
-            .foreground_color
-            .unwrap_or(default_foreground);
-        self.renderer.set_default_foreground(color_to_rgba(
-            self.foreground_color,
-            DEFAULT_RENDER_FOREGROUND_RGBA,
-        ));
-        self.background_color = overrides
-            .background_color
-            .unwrap_or(default_background);
-        self.renderer.set_default_background(color_to_rgba(
-            self.background_color,
-            DEFAULT_RENDER_BACKGROUND_RGBA,
-        ));
-        self.ansi_palette = overrides.ansi_palette;
-        self.renderer
-            .set_ansi_palette(self.ansi_palette.map(native_ansi_palette_to_rgba));
+        self.apply_terminal_base_colors(overrides);
         self.indexed_palette = overrides.indexed_palette;
         self.renderer
             .set_indexed_palette(self.indexed_palette.map(native_indexed_palette_to_rgba));
@@ -1521,6 +1528,7 @@ fn apply_protocol_config_overrides(&mut self, overrides: &Arc<NativeConfigSnapsh
         self.last_rapid_text_blink_at = None;
         self.apply_text_blink_opacity(u8::MAX);
         self.apply_rapid_text_blink_opacity(u8::MAX);
+        self.frame_needs_full_repaint = true;
     }
 
     fn apply_default_cursor_style_override(
@@ -1617,7 +1625,14 @@ fn apply_protocol_config_overrides(&mut self, overrides: &Arc<NativeConfigSnapsh
             self.frame_needs_full_repaint = true;
             return;
         }
-        self.window_padding = window_padding.unwrap_or(if self.modern_tab_bar_brand {
+        self.window_padding = window_padding.unwrap_or(if self.has_desktop_workspace() {
+            NativeWindowPadding {
+                left: NativeWindowPaddingDimension::Pixels(18),
+                right: NativeWindowPaddingDimension::Pixels(18),
+                top: NativeWindowPaddingDimension::Pixels(14),
+                bottom: NativeWindowPaddingDimension::Pixels(9),
+            }
+        } else if self.modern_tab_bar_brand {
             MODERN_DEFAULT_WINDOW_PADDING
         } else {
             DEFAULT_WINDOW_PADDING
@@ -2539,6 +2554,10 @@ impl NativeWindowApp {
         {
             eprintln!("failed to sync pane current working directory: {error:?}");
         }
+        #[cfg(target_os = "macos")]
+        if pane == self.app_shell.active_pane_id() {
+            self.sync_desktop_workspace();
+        }
     }
 
     fn pane_launch_current_working_dir(&self, pane: rterm_core::PaneId) -> Option<&str> {
@@ -2809,6 +2828,8 @@ impl NativeWindowApp {
     }
 
     fn apply_window_title(&self) {
+        #[cfg(target_os = "macos")]
+        self.sync_desktop_workspace();
         let title = self.effective_window_title();
         #[cfg(test)]
         if self.applied_window_titles.borrow().is_some() {
@@ -2853,6 +2874,9 @@ impl NativeWindowApp {
 
         let runtime = self.spawn_pane_runtime_for_active_pane()?;
         self.install_active_runtime(runtime);
+        if self.startup.restored_layout {
+            self.spawn_restored_inactive_panes();
+        }
         Ok(())
     }
 
@@ -2918,7 +2942,8 @@ impl NativeWindowApp {
             &environment,
             self.default_cwd.as_deref(),
             &term_session_id,
-        );
+        )
+        .with_zsh_syntax_highlighting();
         let size = self
             .pane_runtime_ref(pane_id)
             .ok_or_else(|| {
@@ -3364,7 +3389,8 @@ impl NativeWindowApp {
             &environment,
             self.default_cwd.as_deref(),
             &term_session_id,
-        );
+        )
+        .with_zsh_syntax_highlighting();
 
         let (pty_size, runtime) = self.prepare_pane_spawn_runtime(pane_id)?;
         self.metrics.start_spawn_timer();
@@ -3894,13 +3920,25 @@ impl NativeWindowApp {
             self.key_map_preference,
         );
 
+        if !default_assignment_disabled
+            && (self.handle_cycle_window_shortcut(logical_key, physical_key, modifiers)
+                || self.handle_close_window_shortcut(logical_key, physical_key, modifiers))
+        {
+            return Ok(());
+        }
+
         if !default_assignment_disabled && window_clear_scrollback_shortcut(logical_key, modifiers)
         {
             self.clear_scrollback();
             return Ok(());
         }
 
-        if self.handle_toggle_full_screen_shortcut(logical_key, modifiers) {
+        if self.handle_toggle_full_screen_shortcut_with_preference(
+            logical_key,
+            Some(physical_key),
+            modifiers,
+            self.key_map_preference,
+        ) {
             return Ok(());
         }
 
@@ -5200,6 +5238,10 @@ impl NativeWindowApp {
         let Some(search) = self.active_ui.search() else {
             return Vec::new();
         };
+        #[cfg(target_os = "macos")]
+        if self.desktop_workspace.as_ref().is_some_and(|ui| ui.search_open()) {
+            return Vec::new();
+        }
         let query = search.query.clone();
         let current = search.current;
         let editing = search.editing;
@@ -5241,10 +5283,11 @@ impl NativeWindowApp {
         let background = self
             .command_palette_bg_color
             .unwrap_or(DEFAULT_COMMAND_PALETTE_BG_COLOR);
-        // Keep the editor outside the PTY viewport.  The workspace chrome
-        // reserves this row in production; extending the render snapshot is
-        // also safe for the compact/no-chrome test and fallback layout.
-        let row = self.terminal_frame_row_offset().saturating_add(size.rows);
+        // AppKit owns the footer, so overlay the last visible terminal row while
+        // searching. The grid-based chrome has a dedicated status row below it.
+        let row = self.terminal_frame_row_offset().saturating_add(
+            size.rows.saturating_sub(u16::from(self.has_desktop_workspace())),
+        );
         let mut cells = (0..size.columns)
             .map(|column| ui_render_cell(row, column, ' ', foreground, background, true))
             .collect::<Vec<_>>();
@@ -5760,7 +5803,9 @@ impl NativeWindowApp {
         handler.allows_default(event)
     }
 
-    fn dispatch_update_status(&mut self) {
+    fn dispatch_update_status(&mut self) -> bool {
+        let previous_left = self.left_status.clone();
+        let previous_right = self.right_status.clone();
         let event = NativeWindowStatusUpdateEvent {
             window_id: self.app_window_id,
             pane: self.app_shell.active_pane_id(),
@@ -5772,7 +5817,9 @@ impl NativeWindowApp {
         if let Some(right_status) = update.right_status {
             self.right_status = right_status;
         }
-        if let Some(config_overrides) = self.lua_update_status_config_overrides.clone() {
+        let config_overrides = self.lua_update_status_config_overrides.clone();
+        let has_config_overrides = config_overrides.is_some();
+        if let Some(config_overrides) = config_overrides {
             self.apply_lua_window_config_overrides(config_overrides);
         }
         if let Some(update) = self.lua_update_status.clone() {
@@ -5786,6 +5833,7 @@ impl NativeWindowApp {
         if let Some(right_status) = (self.update_right_status_handler)(&event) {
             self.right_status = right_status;
         }
+        has_config_overrides || previous_left != self.left_status || previous_right != self.right_status
     }
 
     fn apply_lua_window_config_overrides(
@@ -6942,19 +6990,17 @@ fn lua_window_effective_config_field_text_part3(
             return false;
         }
 
-        self.dispatch_update_status();
+        let repaint = self.dispatch_update_status();
         self.last_status_update_at = Some(now);
-        true
+        repaint
     }
 
     fn update_cursor_blink_phase_if_due(&mut self, now: Instant) -> bool {
         if self.cursor_blink_rate.is_zero() {
-            if self.cursor_blink_opacity_alpha != u8::MAX {
-                self.apply_cursor_blink_opacity(u8::MAX);
-                self.last_cursor_blink_at = None;
-                return true;
-            }
             self.last_cursor_blink_at = None;
+            if self.cursor_blink_opacity_alpha != u8::MAX {
+                return self.apply_cursor_blink_opacity(u8::MAX);
+            }
             return false;
         }
 
@@ -6976,16 +7022,19 @@ fn lua_window_effective_config_field_text_part3(
             return false;
         }
 
-        self.apply_cursor_blink_opacity(alpha);
-        true
+        self.apply_cursor_blink_opacity(alpha)
     }
 
-    fn apply_cursor_blink_opacity(&mut self, alpha: u8) {
+    fn apply_cursor_blink_opacity(&mut self, alpha: u8) -> bool {
         self.cursor_blink_opacity_alpha = alpha;
         self.cursor_blink_visible = alpha > 0;
         self.renderer
             .set_cursor_opacity(f32::from(alpha) / f32::from(u8::MAX));
-        self.frame_needs_full_repaint = true;
+        let repaint = self.pane_snapshots().any(|snapshot| {
+            snapshot.cursor().is_some_and(|cursor| cursor.blinking)
+        });
+        self.frame_needs_full_repaint |= repaint;
+        repaint
     }
 
     fn update_text_blink_phase_if_due(&mut self, now: Instant) -> bool {
@@ -6997,44 +7046,48 @@ fn lua_window_effective_config_field_text_part3(
         let text_blink_rapid_ease_out = self.text_blink_rapid_ease_out;
         let text_blink_opacity_alpha = self.text_blink_opacity_alpha;
         let rapid_text_blink_opacity_alpha = self.rapid_text_blink_opacity_alpha;
-        let mut changed = false;
-        if let Some(alpha) = blink_opacity_alpha_if_changed(
+        let regular = blink_opacity_alpha_if_changed(
             now,
             &mut self.last_text_blink_at,
             text_blink_rate,
             text_blink_ease_in,
             text_blink_ease_out,
             text_blink_opacity_alpha,
-        ) {
+        );
+        if let Some(alpha) = regular {
             self.apply_text_blink_opacity(alpha);
-            changed = true;
         }
-        if let Some(alpha) = blink_opacity_alpha_if_changed(
+        let rapid = blink_opacity_alpha_if_changed(
             now,
             &mut self.last_rapid_text_blink_at,
             text_blink_rate_rapid,
             text_blink_rapid_ease_in,
             text_blink_rapid_ease_out,
             rapid_text_blink_opacity_alpha,
-        ) {
+        );
+        if let Some(alpha) = rapid {
             self.apply_rapid_text_blink_opacity(alpha);
-            changed = true;
         }
-        changed
+        // Advance the phases even when there is nothing to blink. Only glyphs
+        // whose phase changed need a repaint.
+        let repaint = (regular.is_some() || rapid.is_some())
+            && self
+                .pane_snapshots()
+                .any(|snapshot| snapshot.has_text_blink(regular.is_some(), rapid.is_some()));
+        self.frame_needs_full_repaint |= repaint;
+        repaint
     }
 
     fn apply_text_blink_opacity(&mut self, alpha: u8) {
         self.text_blink_opacity_alpha = alpha;
         self.renderer
             .set_text_blink_opacity(f32::from(alpha) / f32::from(u8::MAX));
-        self.frame_needs_full_repaint = true;
     }
 
     fn apply_rapid_text_blink_opacity(&mut self, alpha: u8) {
         self.rapid_text_blink_opacity_alpha = alpha;
         self.renderer
             .set_rapid_text_blink_opacity(f32::from(alpha) / f32::from(u8::MAX));
-        self.frame_needs_full_repaint = true;
     }
 
     fn dispatch_bells(&mut self, pane: rterm_core::PaneId, count: u64) {
@@ -7397,6 +7450,11 @@ fn lua_window_effective_config_field_text_part3(
         pane_id: rterm_core::PaneId,
         status: Option<PtyExitStatus>,
     ) -> bool {
+        // An explicit close can remove the pane before its worker replies.
+        if !self.app_shell.pane_ids().contains(&pane_id) {
+            return false;
+        }
+
         let Some(status) = status else {
             return if matches!(self.exit_behavior, NativeExitBehavior::Close) {
                 self.close_pane_after_exit(pane_id)

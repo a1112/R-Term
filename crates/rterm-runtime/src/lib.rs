@@ -15,6 +15,9 @@ pub mod query_dcs;
 mod shutdown;
 pub mod terminal;
 
+#[cfg(feature = "frame-trace")]
+pub mod frame_trace;
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

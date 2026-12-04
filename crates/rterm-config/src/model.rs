@@ -86,9 +86,15 @@ pub struct RenderConfig {
     pub max_fps: u16,
 }
 
+impl RenderConfig {
+    pub const DEFAULT_MAX_FPS: u16 = 120;
+}
+
 impl Default for RenderConfig {
     fn default() -> Self {
-        Self { max_fps: 60 }
+        Self {
+            max_fps: Self::DEFAULT_MAX_FPS,
+        }
     }
 }
 

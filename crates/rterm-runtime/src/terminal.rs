@@ -1,4 +1,5 @@
 use std::io::{self, Write as _};
+use std::sync::Arc;
 
 use rterm_terminal::{
     Cell, CellWidthOverride, Color, CursorShape, CursorStyle, Terminal, TerminalResizeOutcome,
@@ -49,6 +50,7 @@ pub struct TerminalRuntime {
     metadata_source_entries_inspected: u64,
     capture_host_stream: bool,
     synchronized_console_output: Vec<u8>,
+    synchronized_start_sequence: Option<usize>,
     #[cfg(test)]
     fixture_trace_id: u64,
     #[cfg(test)]
@@ -100,6 +102,7 @@ impl TerminalRuntime {
             metadata_source_entries_inspected: 0,
             capture_host_stream: false,
             synchronized_console_output: Vec::new(),
+            synchronized_start_sequence: None,
             #[cfg(test)]
             fixture_trace_id: 0,
             #[cfg(test)]
@@ -292,6 +295,26 @@ impl TerminalRuntime {
         bytes: &[u8],
         buffers: &'buffers mut RuntimeBuffers,
     ) -> RuntimeDelta<'buffers> {
+        self.feed_into_inner(bytes, buffers, false).0
+    }
+
+    /// Retains the latest complete presentation when a feed enters another
+    /// synchronized update before it ends. `None` also covers an ordinary
+    /// completed feed, whose final terminal can be captured by the caller.
+    pub(crate) fn feed_into_with_committed_snapshot<'buffers>(
+        &mut self,
+        bytes: &[u8],
+        buffers: &'buffers mut RuntimeBuffers,
+    ) -> (RuntimeDelta<'buffers>, Option<Arc<Terminal>>) {
+        self.feed_into_inner(bytes, buffers, true)
+    }
+
+    fn feed_into_inner<'buffers>(
+        &mut self,
+        bytes: &[u8],
+        buffers: &'buffers mut RuntimeBuffers,
+        capture_committed_snapshot: bool,
+    ) -> (RuntimeDelta<'buffers>, Option<Arc<Terminal>>) {
         let capacities = buffers.begin_feed();
         let Self {
             terminal,
@@ -307,11 +330,12 @@ impl TerminalRuntime {
             metadata_source_entries_inspected,
             capture_host_stream,
             synchronized_console_output,
+            synchronized_start_sequence,
             ..
         } = self;
         let screen_identity_generation = terminal.screen_identity_generation();
         let response_size = output_filter.size;
-        let (bell_count, progress_candidate) = {
+        let (bell_count, progress_candidate, committed_snapshot) = {
             let mut context = FeedIntoContext {
                 terminal,
                 visible_output_filter,
@@ -327,11 +351,19 @@ impl TerminalRuntime {
                 runtime_progress_state,
                 capture_host_stream: *capture_host_stream,
                 synchronized_console_output,
+                synchronized_start_sequence,
+                capture_committed_snapshot,
+                committed_snapshot: None,
+                unpublished_visual_change: false,
                 bell_count: 0,
                 progress_candidate: false,
             };
             output_filter.for_each_event(bytes, |event| context.feed_event_into(event));
-            (context.bell_count, context.progress_candidate)
+            (
+                context.bell_count,
+                context.progress_candidate,
+                context.committed_snapshot,
+            )
         };
 
         let metadata_changed = publish_pending_metadata(
@@ -346,11 +378,19 @@ impl TerminalRuntime {
             terminal.screen_identity_generation() != screen_identity_generation;
         let snapshot_changed = buffers.has_damage() || screen_identity_changed || metadata_changed;
         buffers.finish_feed(capacities);
-        RuntimeDelta::new(
-            buffers,
-            bell_count,
-            snapshot_changed,
-            screen_identity_changed,
+        let committed_snapshot = if mode_tracker.synchronized_output() {
+            committed_snapshot
+        } else {
+            None
+        };
+        (
+            RuntimeDelta::new(
+                buffers,
+                bell_count,
+                snapshot_changed,
+                screen_identity_changed,
+            ),
+            committed_snapshot,
         )
     }
 
@@ -377,6 +417,7 @@ impl TerminalRuntime {
                 buffers.push_mode_change(change);
             }
         });
+        self.synchronized_start_sequence = None;
         if self.capture_host_stream {
             flush_synchronized_console_output(buffers, &mut self.synchronized_console_output);
         }
@@ -511,9 +552,8 @@ impl TerminalRuntime {
         self.mode_tracker.bracketed_paste()
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub fn synchronized_output(&self) -> bool {
+    pub(crate) fn synchronized_output(&self) -> bool {
         self.mode_tracker.synchronized_output()
     }
 
@@ -642,6 +682,10 @@ struct FeedIntoContext<'runtime> {
     runtime_progress_state: &'runtime mut TerminalProgress,
     capture_host_stream: bool,
     synchronized_console_output: &'runtime mut Vec<u8>,
+    synchronized_start_sequence: &'runtime mut Option<usize>,
+    capture_committed_snapshot: bool,
+    committed_snapshot: Option<Arc<Terminal>>,
+    unpublished_visual_change: bool,
     bell_count: u64,
     progress_candidate: bool,
 }
@@ -734,6 +778,7 @@ impl FeedIntoContext<'_> {
         capture_console: bool,
     ) {
         let was_synchronized = self.mode_tracker.synchronized_output();
+        let previous_sequence = self.terminal.current_seqno();
         if capture_console {
             capture_console_bytes(
                 self.buffers,
@@ -749,6 +794,9 @@ impl FeedIntoContext<'_> {
             } else {
                 self.mode_tracker.process_without_emitting(display);
             }
+        }
+        if !was_synchronized && self.mode_tracker.synchronized_output() {
+            self.enter_synchronized_output();
         }
         if capture_console && was_synchronized && !self.mode_tracker.synchronized_output() {
             flush_synchronized_console_output(self.buffers, self.synchronized_console_output);
@@ -772,6 +820,14 @@ impl FeedIntoContext<'_> {
         if !self.mode_tracker.synchronized_output() {
             self.terminal.drain_damage_into(self.buffers.damage_mut());
         }
+        if was_synchronized && !self.mode_tracker.synchronized_output() {
+            self.leave_synchronized_output();
+        } else if !was_synchronized
+            && !self.mode_tracker.synchronized_output()
+            && self.terminal.current_seqno() != previous_sequence
+        {
+            self.unpublished_visual_change = true;
+        }
     }
 
     fn feed_enq(&mut self) {
@@ -791,6 +847,10 @@ impl FeedIntoContext<'_> {
 
     fn feed_synchronized_output_mode(&mut self, sequence: &PrivateModeSequence) {
         let enabled = sequence.enabled;
+        let was_synchronized = self.mode_tracker.synchronized_output();
+        if enabled && !was_synchronized {
+            self.enter_synchronized_output();
+        }
         apply_private_mode_into(
             self.mode_tracker,
             sequence,
@@ -803,6 +863,28 @@ impl FeedIntoContext<'_> {
             }
             self.terminal.drain_damage_into(self.buffers.damage_mut());
         }
+        if was_synchronized && !self.mode_tracker.synchronized_output() {
+            self.leave_synchronized_output();
+        }
+    }
+
+    fn enter_synchronized_output(&mut self) {
+        if self.capture_committed_snapshot && self.unpublished_visual_change {
+            let mut snapshot = self.terminal.clone();
+            // The normal end-of-feed snapshot is taken after metadata is
+            // extracted from the worker. Do not leak the pending markers into
+            // the separately owned presentation runtime.
+            snapshot.clear_pending_metadata_changes();
+            self.committed_snapshot = Some(Arc::new(snapshot));
+        }
+        self.unpublished_visual_change = false;
+        *self.synchronized_start_sequence = Some(self.terminal.current_seqno());
+    }
+
+    fn leave_synchronized_output(&mut self) {
+        let start = self.synchronized_start_sequence.take();
+        self.unpublished_visual_change |=
+            start.is_none_or(|sequence| sequence != self.terminal.current_seqno());
     }
 }
 
@@ -2555,6 +2637,178 @@ mod tests {
         OscResponseTerminator, TerminalNotification, TerminalOutputFilter, TerminalProgress,
         TerminalResponse, TerminalRuntime, XtGetTcapEntry, XtGetTcapResponse, XtSmGraphicsRequest,
     };
+
+    fn committed_snapshot_text(terminal: &rterm_terminal::Terminal) -> String {
+        let grid = terminal.grid();
+        let size = grid.size();
+        (0..size.rows)
+            .flat_map(|row| (0..size.columns).map(move |column| grid.get(row, column).unwrap()))
+            .map(|cell| cell.text())
+            .collect()
+    }
+
+    #[test]
+    fn committed_snapshot_not_created_for_a_regular_complete_synchronized_frame() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (delta, snapshot) = runtime
+            .feed_into_with_committed_snapshot(b"\x1b[?2026hcomplete\x1b[?2026l", &mut buffers);
+        assert!(snapshot.is_none());
+        assert!(delta.snapshot_changed());
+        assert!(!runtime.synchronized_output());
+        assert!(terminal_text(&runtime).contains("complete"));
+    }
+
+    #[test]
+    fn committed_snapshot_retains_prefix_before_open_synchronized_update() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (delta, snapshot) =
+            runtime.feed_into_with_committed_snapshot(b"before\x1b[?2026hhidden", &mut buffers);
+        assert!(!delta.damage().is_empty());
+        let snapshot = snapshot.expect("completed prefix");
+        assert!(committed_snapshot_text(&snapshot).starts_with("before"));
+        assert!(!committed_snapshot_text(&snapshot).contains("hidden"));
+        assert!(runtime.synchronized_output());
+        assert!(terminal_text(&runtime).contains("beforehidden"));
+    }
+
+    #[test]
+    fn committed_snapshot_keeps_metadata_values_without_pending_markers() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (delta, snapshot) = runtime.feed_into_with_committed_snapshot(
+            b"\x1b]2;committed\x07\x1b[?2026h\x1b]2;held\x07",
+            &mut buffers,
+        );
+        let snapshot = snapshot.expect("completed metadata boundary");
+        assert_eq!(snapshot.title(), Some("committed"));
+        assert!(!snapshot.pending_metadata_changes().title());
+        assert_eq!(
+            delta.metadata().title(),
+            Some(crate::MetadataChangeRef::Set("held"))
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_retains_frame_across_split_release_and_restart() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (_, held) =
+            runtime.feed_into_with_committed_snapshot(b"\x1b[?2026hfirst", &mut buffers);
+        assert!(held.is_none());
+
+        let (delta, snapshot) = runtime
+            .feed_into_with_committed_snapshot(b"\x1b[?2026l\x1b[?2026hsecond", &mut buffers);
+        let snapshot = snapshot.expect("first completed frame");
+        assert!(delta.snapshot_changed());
+        assert!(committed_snapshot_text(&snapshot).starts_with("first"));
+        assert!(!committed_snapshot_text(&snapshot).contains("second"));
+        assert!(terminal_text(&runtime).contains("firstsecond"));
+
+        let (released, snapshot) =
+            runtime.feed_into_with_committed_snapshot(b"\x1b[?2026l", &mut buffers);
+        assert!(snapshot.is_none());
+        assert!(released.snapshot_changed());
+        assert!(!runtime.synchronized_output());
+    }
+
+    #[test]
+    fn committed_snapshot_includes_cursor_only_frame_without_cell_damage() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 3));
+        let mut buffers = RuntimeBuffers::default();
+        let (_, snapshot) = runtime
+            .feed_into_with_committed_snapshot(b"\x1b[?2026h\x1b[2;3H\x1b[?25l", &mut buffers);
+        assert!(snapshot.is_none());
+        let (delta, snapshot) = runtime.feed_into_with_committed_snapshot(
+            b"\x1b[?2026l\x1b[?2026h\x1b[1;1H\x1b[?25h",
+            &mut buffers,
+        );
+        assert!(delta.damage().is_empty());
+        assert!(!delta.snapshot_changed());
+        let snapshot = snapshot.expect("cursor-only completed frame");
+        assert_eq!(snapshot.cursor(), (1, 2));
+        assert!(!snapshot.cursor_visible());
+        assert_eq!(runtime.terminal().cursor(), (0, 0));
+        assert!(runtime.terminal().cursor_visible());
+    }
+
+    #[test]
+    fn committed_snapshot_ignores_repeated_sync_start_and_keeps_latest_frame() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(30, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (_, snapshot) = runtime
+            .feed_into_with_committed_snapshot(b"\x1b[?2026hfirst\x1b[?2026hsecond", &mut buffers);
+        assert!(snapshot.is_none());
+        let (_, snapshot) = runtime.feed_into_with_committed_snapshot(
+            b"\x1b[?2026l\x1b[?2026hthird\x1b[?2026l\x1b[?2026hpartial",
+            &mut buffers,
+        );
+        let text = committed_snapshot_text(&snapshot.expect("latest completed frame"));
+        assert!(text.contains("firstsecondthird"));
+        assert!(!text.contains("partial"));
+    }
+
+    #[test]
+    fn committed_snapshot_tracks_reset_exiting_sync_before_next_start() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (_, snapshot) =
+            runtime.feed_into_with_committed_snapshot(b"\x1b[?2026hhidden", &mut buffers);
+        assert!(snapshot.is_none());
+        let (_, snapshot) =
+            runtime.feed_into_with_committed_snapshot(b"\x1bc\x1b[?2026hpartial", &mut buffers);
+        let text = committed_snapshot_text(&snapshot.expect("reset completed frame"));
+        assert!(!text.contains("hidden"));
+        assert!(!text.contains("partial"));
+        assert!(runtime.synchronized_output());
+    }
+
+    #[test]
+    fn committed_snapshot_handles_split_sync_control_and_empty_transactions() {
+        let mut runtime = TerminalRuntime::new(TerminalSize::new(20, 2));
+        let mut buffers = RuntimeBuffers::default();
+        let (_, snapshot) = runtime.feed_into_with_committed_snapshot(b"old\x1b[?20", &mut buffers);
+        assert!(snapshot.is_none());
+        assert!(!runtime.synchronized_output());
+        let (_, snapshot) = runtime.feed_into_with_committed_snapshot(b"26h", &mut buffers);
+        assert!(snapshot.is_none());
+        assert!(runtime.synchronized_output());
+        let (_, snapshot) =
+            runtime.feed_into_with_committed_snapshot(b"\x1b[?2026l\x1b[?2026h", &mut buffers);
+        assert!(
+            snapshot.is_none(),
+            "empty synchronized frame needs no snapshot"
+        );
+    }
+
+    #[test]
+    fn committed_snapshot_capture_preserves_existing_delta_and_effect_order() {
+        let mut ordinary = TerminalRuntime::new(TerminalSize::new(30, 2));
+        let mut observed = TerminalRuntime::new(TerminalSize::new(30, 2));
+        ordinary.set_capture_host_stream(true);
+        observed.set_capture_host_stream(true);
+        let mut ordinary_buffers = RuntimeBuffers::default();
+        let mut observed_buffers = RuntimeBuffers::default();
+        let input = b"\x1b[?2026hA\x07\x1b[6n\x1b]52;c;aGVsbG8=\x07\x1b[?2026l\x1b[?2026hB";
+        let ordinary_delta = ordinary.feed_into(input, &mut ordinary_buffers);
+        let (observed_delta, snapshot) =
+            observed.feed_into_with_committed_snapshot(input, &mut observed_buffers);
+        assert!(snapshot.is_some());
+        assert_eq!(
+            ordinary_delta.visible_bytes(),
+            observed_delta.visible_bytes()
+        );
+        assert_eq!(ordinary_delta.damage(), observed_delta.damage());
+        assert_eq!(
+            ordinary_delta.snapshot_changed(),
+            observed_delta.snapshot_changed()
+        );
+        assert_eq!(
+            ordinary_delta.effects().collect::<Vec<_>>(),
+            observed_delta.effects().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn normal_runtime_keeps_query_scan_counter_disabled() {

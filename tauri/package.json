@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",
+    "build:macos-120": "tauri build --features macos-high-refresh --bundles app --config src-tauri/tauri.high-refresh.conf.json",
     "build:functional": "tauri build --config src-tauri/tauri.functional.conf.json --features functional-test-observer",
     "tauri": "tauri"
   },

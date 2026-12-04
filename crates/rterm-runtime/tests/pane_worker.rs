@@ -7,8 +7,8 @@ use rterm_runtime::testing::{
     ExitAction, ReadAction, ScriptedTransport, VirtualClock, WriteAction,
 };
 use rterm_runtime::{
-    BatchPolicy, MailboxLimits, PaneNotice, PaneWorkerConfig, RuntimeEffectKind, RuntimeHub,
-    SessionExit, SubmitResult, TerminalRuntime,
+    BatchPolicy, MailboxLimits, PaneNotice, PaneToken, PaneWorkerConfig, RuntimeEffectKind,
+    RuntimeHub, SessionExit, SubmitResult, TerminalRuntime, TryRecvError,
 };
 use rterm_types::PaneId;
 use rterm_types::TerminalSize;
@@ -342,6 +342,142 @@ fn restart_issues_a_new_generation_rejects_old_handle_and_filters_stale_notices(
     assert_eq!(hub.live_thread_count(), 0);
 }
 
+fn hub_with_deferred_close(pane: PaneId) -> (RuntimeHub<VirtualClock>, PaneToken) {
+    let mut hub = RuntimeHub::new(VirtualClock::new(Instant::now()));
+    let (transport, _) = ScriptedTransport::new(
+        [ReadAction::bytes(b"synthetic-output\x07"), ReadAction::Eof],
+        [WriteAction::accept(usize::MAX)],
+        [ExitAction::Exited(SessionExit {
+            status: Some(0),
+            signal: None,
+        })],
+    );
+    let config = PaneWorkerConfig {
+        capture_host_stream: true,
+        ..PaneWorkerConfig::default()
+    };
+    let handle = hub
+        .open(pane, transport, config)
+        .expect("open scripted pane");
+    let token = handle.token();
+    recv_ready(&mut hub, token);
+
+    // Ready proves the worker started; zero now proves Closed is already queued.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hub.live_thread_count() != 0 {
+        assert!(Instant::now() < deadline, "scripted pane did not finish");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut saw_wake = false;
+    while let Ok(notice) = hub.try_recv_notice() {
+        assert_eq!(notice.pane(), token);
+        assert!(!matches!(notice, PaneNotice::Closed { .. }));
+        saw_wake |= matches!(notice, PaneNotice::Wake(_));
+    }
+    assert!(saw_wake, "undrained final output must defer the close");
+    (hub, token)
+}
+
+fn assert_deferred_close_does_not_retire_replacement(blocking: bool) {
+    let pane = PaneId::new(71);
+    let (mut hub, first) = hub_with_deferred_close(pane);
+    let (transport, driver) =
+        scripted_session([ReadAction::Block], [WriteAction::accept(usize::MAX)]);
+    let second = hub
+        .restart(pane, transport, PaneWorkerConfig::default())
+        .expect("restart scripted pane");
+
+    let notice = if blocking {
+        Some(hub.recv_notice().expect("replacement ready"))
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match hub.try_recv_notice() {
+                Ok(notice) => break Some(notice),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break None,
+            }
+        }
+    };
+    let replacement_owned = hub.drain_pane(second.token(), 0).is_some();
+    let replacement_can_close = hub.begin_close(second.token(), Duration::ZERO);
+
+    // The buggy implementation detaches the replacement from the live map.
+    // End the memory reader explicitly so even a failing baseline joins safely.
+    driver.push_read(ReadAction::Eof);
+    hub.shutdown();
+    assert_eq!(hub.live_thread_count(), 0);
+    assert_ne!(first, second.token());
+    assert!(
+        replacement_owned,
+        "cached old close removed the replacement"
+    );
+    assert!(replacement_can_close, "replacement lost its close owner");
+    assert_eq!(notice, Some(PaneNotice::Ready(second.token())));
+}
+
+#[test]
+fn blocking_receive_filters_deferred_close_after_restart() {
+    assert_deferred_close_does_not_retire_replacement(true);
+}
+
+#[test]
+fn nonblocking_receive_filters_deferred_close_after_restart() {
+    assert_deferred_close_does_not_retire_replacement(false);
+}
+
+#[test]
+fn expired_generation_discards_its_deferred_close_without_a_replacement() {
+    let (mut hub, token) = hub_with_deferred_close(PaneId::new(72));
+    assert!(hub.begin_close(token, Duration::ZERO));
+    assert_eq!(hub.reap_expired(), 1);
+    let notice = hub.try_recv_notice();
+    hub.shutdown();
+
+    assert_eq!(notice, Err(TryRecvError::Empty));
+    assert_eq!(hub.live_thread_count(), 0);
+}
+
+#[test]
+fn current_deferred_close_waits_for_effects_and_is_delivered_once() {
+    let (mut hub, token) = hub_with_deferred_close(PaneId::new(73));
+    let first = hub.drain_pane(token, 0).expect("pending publication");
+    assert!(first.frame.is_none());
+    assert!(first.effects.is_empty());
+    assert!(first.continuation);
+    assert_eq!(hub.try_recv_notice(), Err(TryRecvError::Empty));
+
+    let final_drain = hub.drain_pane(token, usize::MAX).expect("final effects");
+    assert!(final_drain.frame.is_some());
+    let bytes = final_drain
+        .effects
+        .iter()
+        .filter_map(|effect| match effect.effect.kind() {
+            RuntimeEffectKind::HostStream(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(bytes, b"synthetic-output\x07");
+    assert_eq!(
+        hub.recv_notice().expect("current close"),
+        PaneNotice::Closed {
+            pane: token,
+            exit: Some(SessionExit {
+                status: Some(0),
+                signal: None,
+            }),
+        }
+    );
+    assert!(hub.drain_pane(token, 0).is_none());
+    assert_eq!(hub.try_recv_notice(), Err(TryRecvError::Empty));
+    hub.shutdown();
+    assert_eq!(hub.live_thread_count(), 0);
+}
+
 #[test]
 fn restart_with_runtime_installs_the_configured_replacement_generation() {
     let clock = VirtualClock::new(Instant::now());
@@ -413,6 +549,50 @@ fn expired_close_interrupts_blocked_writer_and_hands_join_to_reaper() {
 }
 
 #[test]
+fn incomplete_synchronized_output_answers_queries_without_publishing_a_frame() {
+    let mut hub = RuntimeHub::new(VirtualClock::new(Instant::now()));
+    let (transport, driver) = scripted_session(
+        [ReadAction::Block, ReadAction::Block, ReadAction::Block],
+        [WriteAction::accept(usize::MAX); 2],
+    );
+    let handle = hub
+        .open(PaneId::new(23), transport, PaneWorkerConfig::default())
+        .expect("open pane");
+    let token = handle.token();
+    recv_ready(&mut hub, token);
+
+    driver.push_read(ReadAction::bytes(b"ready"));
+    recv_wake(&mut hub, token);
+    let baseline = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
+
+    let held = b"\x1b[?2026hheld\x1b[5n";
+    driver.push_read(ReadAction::bytes(held));
+    driver.wait_until_accepted_write_len(4);
+    assert_eq!(driver.accepted_writes(), b"\x1b[0n");
+    assert_eq!(handle.submit_input(b"key".to_vec()), SubmitResult::Accepted);
+    let barrier = recv_matching_notice(&mut hub, |notice| {
+        matches!(notice, PaneNotice::Wake(_) | PaneNotice::InputWriteCompleted { byte_count: 3, .. })
+    });
+    assert!(matches!(
+        barrier,
+        PaneNotice::InputWriteCompleted { pane, byte_count: 3, .. } if pane == token
+    ));
+    assert!(hub.drain_pane(token, usize::MAX).unwrap().frame.is_none());
+
+    let close = b"\x1b[?2026l";
+    driver.push_read(ReadAction::bytes(close));
+    recv_wake(&mut hub, token);
+    let committed = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
+    assert!(committed.snapshot_changed);
+    assert_ne!(committed.state.visible_digest, baseline.state.visible_digest);
+    assert_eq!(committed.metrics.transport_bytes, close.len());
+    let metrics = hub.publication_metrics(token).unwrap();
+    assert_eq!(metrics.source_bytes, (b"ready".len() + held.len() + close.len()) as u64);
+    assert_eq!(metrics.max_batch_bytes, held.len());
+    hub.shutdown();
+}
+
+#[test]
 fn close_publishes_synchronized_final_damage_and_effects_before_closed() {
     let clock = VirtualClock::new(Instant::now());
     let mut hub = RuntimeHub::new(clock);
@@ -429,7 +609,8 @@ fn close_publishes_synchronized_final_damage_and_effects_before_closed() {
     driver.push_read(ReadAction::bytes(b"\x1b[?2026hheld\x07"));
     recv_wake(&mut hub, token);
     let held = hub.drain_pane(token, usize::MAX).expect("held drain");
-    assert!(!held.frame.expect("held frame").snapshot_changed);
+    assert!(held.frame.is_none());
+    assert_eq!(held.completed_revision, Some(held.effects[0].revision));
     assert!(matches!(
         held.effects.as_slice(),
         [effect] if matches!(effect.effect.kind(), RuntimeEffectKind::Bell { .. })
@@ -447,6 +628,65 @@ fn close_publishes_synchronized_final_damage_and_effects_before_closed() {
     ));
     hub.shutdown();
     assert_eq!(hub.live_thread_count(), 0);
+}
+
+#[test]
+fn synchronized_effects_leave_the_last_completed_frame_available_before_release() {
+    let mut hub = RuntimeHub::new(VirtualClock::new(Instant::now()));
+    let (transport, driver) = scripted_session(
+        [
+            ReadAction::Block,
+            ReadAction::Block,
+            ReadAction::Block,
+            ReadAction::Block,
+            ReadAction::Block,
+        ],
+        [WriteAction::accept(usize::MAX); 2],
+    );
+    let handle = hub
+        .open(PaneId::new(25), transport, PaneWorkerConfig::default())
+        .expect("open pane");
+    let token = handle.token();
+    recv_ready(&mut hub, token);
+
+    driver.push_read(ReadAction::bytes(b"\x1b[?2026hA\x1b[?2026l\x1b[?2026hB"));
+    recv_wake(&mut hub, token);
+    driver.push_read(ReadAction::bytes(b"\x07\x1b[5n"));
+    driver.wait_until_accepted_write_len(4);
+    assert_eq!(handle.submit_input(b"key".to_vec()), SubmitResult::Accepted);
+    recv_matching_notice(&mut hub, |notice| {
+        matches!(notice, PaneNotice::InputWriteCompleted { byte_count: 3, .. })
+    });
+
+    let drain = hub.drain_pane(token, usize::MAX).expect("committed frame and bell");
+    let frame = drain.frame.expect("completed frame before the second open update");
+    let cells = frame.snapshot.grid().row(0).unwrap().cells();
+    assert_eq!((cells[0].text(), cells[1].text()), ("A", " "));
+    assert!(matches!(drain.effects[0].effect.kind(), RuntimeEffectKind::Bell { .. }));
+    assert_eq!(drain.completed_revision, Some(drain.effects[0].revision));
+    assert!(frame.revision < drain.effects[0].revision);
+
+    driver.push_read(ReadAction::bytes(b"\x1b]2;during update\x07"));
+    recv_wake(&mut hub, token);
+    let metadata_frame = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
+    assert_eq!(metadata_frame.snapshot.window_title(), Some("during update"));
+    assert_eq!(metadata_frame.snapshot.grid().row(0).unwrap().cells()[1].text(), " ");
+
+    let size = TerminalSize::new(100, 30);
+    assert_eq!(handle.resize(size), SubmitResult::Accepted);
+    recv_wake(&mut hub, token);
+    let resized = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
+    assert_eq!(resized.snapshot.grid().size(), size);
+    assert_eq!(resized.snapshot.grid().row(0).unwrap().cells()[1].text(), " ");
+    assert!(resized.full_repaint);
+
+    driver.push_read(ReadAction::bytes(b"\x1b[?2026l"));
+    recv_wake(&mut hub, token);
+    let frame = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
+    assert_eq!(frame.snapshot.grid().row(0).unwrap().cells()[1].text(), "B");
+    assert_eq!(frame.snapshot.window_title(), Some("during update"));
+    assert!(frame.full_repaint || !frame.damage.is_empty());
+    hub.shutdown();
 }
 
 #[test]
@@ -612,7 +852,8 @@ fn effect_backpressure_wakes_before_the_worker_waits_for_mailbox_space() {
     recv_ready(&mut hub, token);
 
     let mut bodies = Vec::new();
-    while bodies.len() < 3 {
+    let mut completed = false;
+    while !completed {
         recv_wake(&mut hub, token);
         let mut continuation = true;
         while continuation {
@@ -622,6 +863,13 @@ fn effect_backpressure_wakes_before_the_worker_waits_for_mailbox_space() {
                     RuntimeEffectKind::Notification { body, .. } => bodies.push(body.clone()),
                     other => panic!("unexpected effect {other:?}"),
                 }
+            }
+            if drain.completed_revision.is_some() {
+                assert_eq!(bodies.len(), 3, "completion cannot overtake a blocked effect");
+                assert!(drain.frame.is_some());
+                completed = true;
+            } else {
+                assert!(drain.frame.is_none());
             }
             continuation = drain.continuation;
         }

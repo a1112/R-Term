@@ -3,6 +3,49 @@ use rterm_terminal::Color;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use super::PaneRenderRect;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DesktopPaneHeaderTarget {
+    Focus(rterm_core::PaneId),
+    Close(rterm_core::PaneId),
+}
+
+/// Reserve one visible row per split pane. Tiny layouts keep the complete PTY
+/// area until they can display a header and at least one terminal row.
+pub(crate) fn reserve_desktop_pane_headers(panes: &mut [PaneRenderRect]) -> bool {
+    if panes.len() < 2
+        || panes
+            .iter()
+            .any(|pane| pane.rows < 2 || pane.columns == 0 || pane.row == u16::MAX)
+    {
+        return false;
+    }
+    for pane in panes {
+        pane.row += 1;
+        pane.rows -= 1;
+    }
+    true
+}
+
+pub(crate) fn desktop_pane_header_target(
+    panes: &[PaneRenderRect],
+    row: u16,
+    column: u16,
+) -> Option<DesktopPaneHeaderTarget> {
+    let pane = panes.iter().find(|pane| {
+        pane.row.checked_sub(1) == Some(row)
+            && column >= pane.column
+            && column < pane.column.saturating_add(pane.columns)
+    })?;
+    let close_width = if pane.columns >= 6 { 3 } else { 1 };
+    if pane.columns > 1 && column >= pane.column.saturating_add(pane.columns - close_width) {
+        Some(DesktopPaneHeaderTarget::Close(pane.pane_id))
+    } else {
+        Some(DesktopPaneHeaderTarget::Focus(pane.pane_id))
+    }
+}
+
 /// The three controls that belong to the native workspace strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceChromeAction {
@@ -33,18 +76,18 @@ pub(crate) struct PaneHeaderSpec<'a> {
 pub(crate) const ACTION_RESERVE_COLUMNS: u16 = 9;
 pub(crate) const WORKSPACE_CHROME_ROWS: u16 = 2;
 
-pub(crate) const GRAPHITE_TITLEBAR_COLOR: Color = Color::Rgb(0x0c, 0x12, 0x19);
-pub(crate) const GRAPHITE_TERMINAL_BACKGROUND: Color = Color::Rgb(0x14, 0x1b, 0x22);
-pub(crate) const GRAPHITE_SEPARATOR: Color = Color::Rgb(0x5d, 0x70, 0x7c);
-const GRAPHITE_ACTION_HOVER: Color = Color::Rgb(0x1e, 0x2a, 0x35);
-const GRAPHITE_PANE_ACTIVE: Color = Color::Rgb(0x16, 0x22, 0x2d);
-const GRAPHITE_PANE_INACTIVE: Color = Color::Rgb(0x10, 0x17, 0x1e);
-const GRAPHITE_STATUS: Color = Color::Rgb(0x0a, 0x10, 0x16);
-const GRAPHITE_FOREGROUND: Color = Color::Rgb(0xd7, 0xe1, 0xe7);
-const GRAPHITE_MUTED: Color = Color::Rgb(0x8c, 0xa0, 0xad);
-const GRAPHITE_DIM: Color = Color::Rgb(0x5d, 0x70, 0x7c);
-const GRAPHITE_ACCENT: Color = Color::Rgb(0x4f, 0xd1, 0xc5);
-const GRAPHITE_WARNING: Color = Color::Rgb(0xf0, 0xb8, 0x5a);
+pub(crate) const GRAPHITE_TITLEBAR_COLOR: Color = Color::Rgb(0x19, 0x21, 0x25);
+pub(crate) const GRAPHITE_TERMINAL_BACKGROUND: Color = Color::Rgb(0x0d, 0x12, 0x15);
+pub(crate) const GRAPHITE_SEPARATOR: Color = Color::Rgb(0x35, 0x44, 0x49);
+const GRAPHITE_ACTION_HOVER: Color = Color::Rgb(0x26, 0x33, 0x38);
+const GRAPHITE_PANE_ACTIVE: Color = Color::Rgb(0x1a, 0x25, 0x26);
+const GRAPHITE_PANE_INACTIVE: Color = Color::Rgb(0x14, 0x1b, 0x1e);
+const GRAPHITE_STATUS: Color = Color::Rgb(0x14, 0x1a, 0x1d);
+const GRAPHITE_FOREGROUND: Color = Color::Rgb(0xe3, 0xea, 0xe9);
+const GRAPHITE_MUTED: Color = Color::Rgb(0x9a, 0xae, 0xb1);
+const GRAPHITE_DIM: Color = Color::Rgb(0x80, 0x92, 0x97);
+const GRAPHITE_ACCENT: Color = Color::Rgb(0x75, 0xe1, 0xc1);
+const GRAPHITE_WARNING: Color = Color::Rgb(0xe8, 0xb7, 0x77);
 
 const ACTIONS: [(WorkspaceChromeAction, char); 3] = [
     (WorkspaceChromeAction::Search, '⌕'),
@@ -176,6 +219,62 @@ pub(crate) fn pane_header_cells(spec: &PaneHeaderSpec<'_>) -> Vec<RenderCell> {
     cells
 }
 
+/// Split-pane chrome for the AppKit workspace, with the same dark palette as
+/// its toolbar. The trailing cells form a distinct close target.
+pub(crate) fn desktop_pane_header_cells(spec: &PaneHeaderSpec<'_>) -> Vec<RenderCell> {
+    if spec.columns == 0 {
+        return Vec::new();
+    }
+    let background = if spec.active {
+        Color::Rgb(0x18, 0x27, 0x32)
+    } else {
+        Color::Rgb(0x12, 0x1a, 0x23)
+    };
+    let foreground = Color::Rgb(0xd6, 0xde, 0xeb);
+    let muted = Color::Rgb(0xa0, 0xaf, 0xc0);
+    let accent = Color::Rgb(0x41, 0xd9, 0xcf);
+    let mut cells = pane_header_background(spec, foreground, background);
+    if spec.active {
+        set_cell(&mut cells, spec.column, '▏', accent, background, true);
+    }
+    if spec.columns >= 2 {
+        let right = spec.column.saturating_add(spec.columns - 1);
+        set_cell(&mut cells, right, '×', muted, background, false);
+    }
+    if spec.columns >= 3 {
+        set_cell(
+            &mut cells,
+            spec.column.saturating_add(1),
+            '•',
+            Color::Rgb(0x90, 0xdb, 0xb5),
+            background,
+            true,
+        );
+        let label = pane_header_label(spec);
+        let available = usize::from(spec.columns.saturating_sub(6));
+        let mut offset = 0usize;
+        for grapheme in label.graphemes(true) {
+            let width = UnicodeWidthStr::width(grapheme).max(1);
+            if offset.saturating_add(width) > available {
+                break;
+            }
+            set_grapheme(
+                &mut cells,
+                spec.column.saturating_add(3).saturating_add(
+                    u16::try_from(offset).unwrap_or(u16::MAX),
+                ),
+                grapheme,
+                width,
+                foreground,
+                background,
+                false,
+            );
+            offset += width;
+        }
+    }
+    cells
+}
+
 fn pane_header_background(
     spec: &PaneHeaderSpec<'_>,
     foreground: Color,
@@ -208,8 +307,10 @@ fn paint_pane_header_controls(
             '▎',
             if spec.attention {
                 GRAPHITE_WARNING
-            } else {
+            } else if spec.active {
                 GRAPHITE_ACCENT
+            } else {
+                GRAPHITE_SEPARATOR
             },
             background,
             true,

@@ -25,13 +25,18 @@ fn manifest_maps_every_app_test_to_one_unique_behavior_id() {
     for line in manifest.lines().filter(|line| !line.starts_with('#')) {
         let fields = line.split('|').collect::<Vec<_>>();
         assert_eq!(fields.len(), 7, "malformed manifest row: {line}");
-        let identity = TestIdentity {
+        let mut identity = TestIdentity {
             source: fields[1].to_owned(),
             name: fields[2].to_owned(),
             occurrence: fields[3].parse().expect("numeric occurrence"),
         };
         assert_eq!(fields[0], behavior_id(&identity, fields[6]));
-        assert_eq!(fields[4], "rterm-app");
+        if let Some(path) = identity.source.strip_prefix("crates/rssh-app/") {
+            assert_eq!(fields[4], "rssh-app");
+            identity.source = format!("crates/rterm-app/{path}");
+        } else {
+            assert_eq!(fields[4], "rterm-app");
+        }
         assert!(!fields[5].is_empty());
         assert!(mapped.insert(identity), "duplicate test mapping: {line}");
         assert!(

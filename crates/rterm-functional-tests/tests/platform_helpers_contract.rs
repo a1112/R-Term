@@ -152,9 +152,17 @@ fn windows_helper_restores_before_focusing_and_verifies_foreground_ownership() {
 fn macos_helper_refuses_untrusted_accessibility_and_posts_cg_events() {
     let source = repo_file("scripts/functional/macos-cgevent.swift");
     assert!(source.contains("AXIsProcessTrustedWithOptions"));
-    assert!(source.contains("CGEventPost"));
+    assert!(source.contains("event.post(tap: .cghidEventTap)"));
+    assert!(source.contains("event.postToPid(pid)"));
     assert!(source.contains("NSRunningApplication"));
     assert!(!source.contains("osascript"));
+    let close = source
+        .split("case \"close\":")
+        .nth(1)
+        .and_then(|body| body.split("default: exit(2)").next())
+        .expect("window close action");
+    assert!(close.contains("postKeyboard(event)"));
+    assert!(!close.contains("terminate()"));
 }
 
 #[test]

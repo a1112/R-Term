@@ -829,13 +829,10 @@ fn blend_rgba_pixel(surface: &mut Surface<'_>, x: u32, y: u32, foreground: [u8; 
 #[must_use]
 pub fn row_shape_plan(snapshot: &TerminalRenderSnapshot, row: u16, columns: u16) -> RowShapePlan {
     let mut clusters = snapshot.terminal_clusters_for_row(row, columns);
-    let cells = snapshot
-        .iter_cells()
-        .filter(|cell| cell.row == row)
-        .map(|cell| (usize::from(cell.column), cell))
-        .collect::<HashMap<_, _>>();
+    let cells = snapshot.row_cells(row);
     let last_rendered_cell = cells
-        .values()
+        .chunk_by(|left, right| left.column == right.column)
+        .filter_map(|group| group.last())
         .filter(|cell| !cell.continuation)
         .map(|cell| usize::from(cell.column).saturating_add(usize::from(cell.columns.max(1))))
         .max()
@@ -846,10 +843,17 @@ pub fn row_shape_plan(snapshot: &TerminalRenderSnapshot, row: u16, columns: u16)
     let mut previous_cursor = false;
     let mut boundary = 0_usize;
     let cursor = snapshot.cursor();
+    let mut cells = cells.iter().peekable();
     for cluster in &mut clusters {
-        let style = cells
-            .get(&cluster.cell_span.start)
-            .copied()
+        let mut current = None;
+        while let Some(cell) =
+            cells.next_if(|cell| usize::from(cell.column) <= cluster.cell_span.start)
+        {
+            if usize::from(cell.column) == cluster.cell_span.start {
+                current = Some(cell);
+            }
+        }
+        let style = current
             .cloned()
             .unwrap_or_else(|| blank_cell(row, cluster.cell_span.start));
         let cursor_here = cursor.is_some_and(|cursor| {

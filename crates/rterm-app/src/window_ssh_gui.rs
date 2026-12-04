@@ -25,12 +25,7 @@ fn attach_native_ssh_writer(
     writer: Box<dyn SshShellWriter>,
 ) -> Result<bool, rterm_ssh::SshSessionError> {
     let cancellation = std::sync::atomic::AtomicBool::new(false);
-    attach_native_ssh_writer_cancellable(
-        remote_writer,
-        pending_resize,
-        writer,
-        &cancellation,
-    )
+    attach_native_ssh_writer_cancellable(remote_writer, pending_resize, writer, &cancellation)
 }
 
 fn attach_native_ssh_writer_cancellable(
@@ -218,8 +213,7 @@ impl NativeWindowApp {
             self.ssh_writer_senders.insert(pane_id, sender);
         }
         if let Some(cancellation) = auxiliary.writer_cancellation {
-            self.ssh_writer_cancellations
-                .insert(pane_id, cancellation);
+            self.ssh_writer_cancellations.insert(pane_id, cancellation);
         }
         if let Some(cancellation) = auxiliary.connection_cancellation {
             self.ssh_connection_cancellations
@@ -411,10 +405,9 @@ impl NativeWindowApp {
                                 continue;
                             };
                             let started = Instant::now();
-                            match writer.write_cancellable(
-                                &bytes,
-                                writer_operation_cancellation.as_ref(),
-                            ) {
+                            match writer
+                                .write_cancellable(&bytes, writer_operation_cancellation.as_ref())
+                            {
                                 Ok(Some(byte_count)) => {
                                     let _ = writer_event_proxy.send_event(
                                         WindowUserEvent::WriteCompleted {

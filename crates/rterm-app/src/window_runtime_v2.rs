@@ -1,9 +1,8 @@
 use super::{
     ActiveV2Close, AppAction, Error, NativeSshCommand, NativeWindowApp, PhysicalSize,
     PtyExitStatus, PtySize, RuntimeHostEvent, TerminalNotification, TerminalResizeOutcome,
-    TerminalSize, terminal_progress_from_runtime, terminal_size_from_window_pixels_with_padding,
+    TerminalSize, terminal_progress_from_runtime,
 };
-
 impl NativeWindowApp {
     pub(super) fn app_action_changes_pane_layout(action: &AppAction) -> bool {
         match action {
@@ -30,12 +29,33 @@ impl NativeWindowApp {
         };
         let active_token = runtime.token_for_pane(active_pane);
         let events = runtime.poll()?;
+        #[cfg(target_os = "macos")]
+        let active_frame_received = self.late_runtime_admission_enabled()
+            && events.iter().any(|event| {
+                matches!(event, RuntimeHostEvent::Frame { pane, .. } if Some(*pane) == active_token)
+            });
+        #[cfg(target_os = "macos")]
+        let active_dirty_frame_received = self.v2_redraw_tolerance_active()
+            && events.iter().any(|event| {
+                matches!(event, RuntimeHostEvent::Frame { pane, damage, full_repaint, .. }
+                    if Some(*pane) == active_token && (*full_repaint || !damage.is_empty()))
+            });
         let mut closed = ActiveV2Close::Open;
         for event in events {
             self.apply_active_v2_event(active_token, event, &mut closed)?;
         }
 
         let ActiveV2Close::Closed { pane, exit } = closed else {
+            // Each runtime turn is fully applied first, preserving ordered input,
+            // mode and clipboard effects before admitting the latest snapshot.
+            #[cfg(target_os = "macos")]
+            if active_frame_received {
+                self.admit_late_runtime_frame();
+            }
+            #[cfg(target_os = "macos")]
+            if active_dirty_frame_received {
+                self.request_early_v2_redraw(std::time::Instant::now());
+            }
             return Ok(None);
         };
         let has_remaining_panes = self
@@ -183,10 +203,10 @@ impl NativeWindowApp {
         }
     }
 
-    fn request_v2_redraw(&self) {
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+    fn request_v2_redraw(&mut self) {
+        // The RunLoop wakes on new PTY output. Reuse the window's cadence and
+        // retain damage for the next deadline when output arrives before it.
+        let _deadline = self.request_redraw_if_due(std::time::Instant::now());
     }
 
     fn apply_v2_clipboard_read(&mut self, selection: &str) -> Result<(), Box<dyn Error>> {
@@ -206,6 +226,8 @@ impl NativeWindowApp {
         metrics: rterm_runtime::RuntimeBatchMetrics,
         full_repaint: bool,
     ) {
+        #[cfg(feature = "native-frame-trace")]
+        rterm_runtime::frame_trace::record("host_received", &terminal, std::time::Duration::ZERO);
         let previous_dimensions = self.runtime.terminal().stable_dimensions();
         self.runtime.install_presentation_snapshot(terminal);
         let dimensions = self.runtime.terminal().stable_dimensions();
@@ -229,6 +251,8 @@ impl NativeWindowApp {
         );
         let snapshot_is_empty = self.snapshot.iter_cells().next().is_none();
         self.metrics.record_first_rendered_cell(snapshot_is_empty);
+        #[cfg(feature = "native-frame-trace")]
+        rterm_runtime::frame_trace::record("host_ready", self.runtime.terminal(), std::time::Duration::ZERO);
     }
 
     fn apply_inactive_v2_frame(
@@ -342,16 +366,9 @@ impl NativeWindowApp {
             self.window_frame.set_size(size);
         }
 
-        let chrome_height =
-            u32::from(self.workspace_chrome_frame_rows()).saturating_mul(self.cell_height());
-        let terminal_size = terminal_size_from_window_pixels_with_padding(
-            size.width,
-            size.height.saturating_sub(chrome_height),
-            self.cell_width(),
-            self.cell_height(),
-            self.window_padding,
-            self.window_dpi,
-        );
+        let terminal_size = self.terminal_grid_for_frame(size.width, size.height);
+        #[cfg(target_os = "macos")]
+        self.layout_desktop_workspace(size);
         let old_terminal_size = self.window_terminal_size_for_layout();
         let split_resize = self
             .app_shell
@@ -453,16 +470,7 @@ impl NativeWindowApp {
         if self.uses_compat_full_window_runtime_model() {
             return self.runtime.terminal().grid().size();
         }
-        let chrome_height =
-            u32::from(self.workspace_chrome_frame_rows()).saturating_mul(self.cell_height());
-        terminal_size_from_window_pixels_with_padding(
-            self.frame_width,
-            self.frame_height.saturating_sub(chrome_height),
-            self.cell_width(),
-            self.cell_height(),
-            self.window_padding,
-            self.window_dpi,
-        )
+        self.terminal_grid_for_frame(self.frame_width, self.frame_height)
     }
 
     fn pane_terminal_sizes_for_layout(
@@ -1030,6 +1038,24 @@ mod tests {
 
         assert_eq!(app.active_pane_id(), active);
         assert_eq!(app.app_shell.pane_ids(), vec![active]);
+        assert!(matches!(closed, ActiveV2Close::Open));
+
+        app.apply_active_v2_event(
+            Some(active_token),
+            RuntimeHostEvent::Closed {
+                pane: inactive_token,
+                exit: Some(rterm_runtime::SessionExit {
+                    status: Some(7),
+                    signal: None,
+                }),
+            },
+            &mut closed,
+        )
+        .expect("ignore a close reply for the removed pane");
+
+        assert_eq!(app.metrics.last_exit_code, Some(0));
+        assert_eq!(app.app_shell.pane_ids(), vec![active]);
+        assert!(!app.window_close_requested);
         assert!(matches!(closed, ActiveV2Close::Open));
     }
 }

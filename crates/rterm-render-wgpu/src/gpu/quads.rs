@@ -173,6 +173,26 @@ impl GpuQuad {
     pub const fn color(self) -> [u8; 4] {
         self.color
     }
+
+    pub(crate) fn join_horizontal(self, right: Self) -> Option<Self> {
+        (self.layer == right.layer
+            && self.color == right.color
+            && self.rect.y == right.rect.y
+            && self.rect.height == right.rect.height
+            && self.rect.x.checked_add(self.rect.width) == Some(right.rect.x))
+        .then(|| {
+            Self::new(
+                self.layer,
+                PixelRect::new(
+                    self.rect.x,
+                    self.rect.y,
+                    self.rect.width.saturating_add(right.rect.width),
+                    self.rect.height,
+                ),
+                self.color,
+            )
+        })
+    }
 }
 
 pub(crate) const INSTANCE_SIZE: usize = 32;

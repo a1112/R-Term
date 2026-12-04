@@ -18,6 +18,9 @@ use portable_pty::{
     PtySize as PortablePtySize, native_pty_system,
 };
 
+#[cfg(unix)]
+mod zsh_integration;
+
 #[cfg(feature = "runtime-adapter")]
 mod runtime_adapter;
 
@@ -2019,6 +2022,8 @@ pub struct PtyCommand {
     args: Vec<String>,
     cwd: Option<PathBuf>,
     env: Vec<(String, String)>,
+    #[cfg(unix)]
+    zsh_syntax_highlighting: bool,
 }
 
 impl PtyCommand {
@@ -2029,12 +2034,32 @@ impl PtyCommand {
             args: Vec::new(),
             cwd: None,
             env: default_terminal_environment(),
+            #[cfg(unix)]
+            zsh_syntax_highlighting: false,
         }
     }
 
     #[must_use]
     pub fn default_shell() -> Self {
         Self::new(default_shell_program())
+    }
+
+    /// Enable bundled syntax highlighting for supported interactive local zsh sessions.
+    ///
+    /// Other programs and unsupported zsh arguments are left unchanged. Preparation
+    /// failures and `RTERM_ZSH_SYNTAX_HIGHLIGHT=0` also leave startup unchanged.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_zsh_syntax_highlighting(mut self) -> Self {
+        self.zsh_syntax_highlighting = true;
+        self
+    }
+
+    /// Enable bundled syntax highlighting where supported. This is a no-op on Windows.
+    #[cfg(not(unix))]
+    #[must_use]
+    pub const fn with_zsh_syntax_highlighting(self) -> Self {
+        self
     }
 
     #[must_use]
@@ -2490,6 +2515,8 @@ pub struct PtySession {
     writer: Option<Box<dyn Write + Send>>,
     close_io: Arc<PtyCloseIo>,
     interrupt: PtySessionInterrupt,
+    #[cfg(unix)]
+    zsh_integration: Option<tempfile::TempDir>,
 }
 
 /// Cloneable out-of-band termination handle for a live PTY child.
@@ -3003,6 +3030,8 @@ struct PtyOwnedProcess {
     master_close: Option<PtyMasterClose>,
     reader_close: Option<CaptureReaderThread>,
     reader_owner: Option<PtyReaderOwner>,
+    #[cfg(unix)]
+    zsh_integration: Option<tempfile::TempDir>,
 }
 
 enum CaptureReadEvent {
@@ -3019,6 +3048,8 @@ struct CaptureIo {
     reader_thread: Option<CaptureReaderThread>,
     close_io: Arc<PtyCloseIo>,
     master_close: Option<PtyMasterClose>,
+    #[cfg(unix)]
+    _zsh_integration: Option<tempfile::TempDir>,
 }
 
 impl CaptureIo {
@@ -3147,6 +3178,8 @@ impl PtyOwnedProcess {
             master_close: None,
             reader_close: None,
             reader_owner: None,
+            #[cfg(unix)]
+            zsh_integration: None,
         }
     }
 
@@ -3499,13 +3532,23 @@ impl PtySession {
             .openpty(size.to_portable())
             .map_err(|error| PtyError::Backend(error.to_string()))?;
 
+        #[cfg(unix)]
+        let (builder, zsh_integration) = zsh_integration::prepare(command);
+        #[cfg(not(unix))]
+        let builder = command.to_builder();
         let child = pair
             .slave
-            .spawn_command(command.to_builder())
+            .spawn_command(builder)
             .map_err(|error| PtyError::Backend(error.to_string()))?;
         drop(pair.slave);
 
-        let mut owned = match acquire_pty_streams(PtyOwnedProcess::new(child, pair.master)) {
+        let owned = PtyOwnedProcess::new(child, pair.master);
+        #[cfg(unix)]
+        let owned = PtyOwnedProcess {
+            zsh_integration,
+            ..owned
+        };
+        let mut owned = match acquire_pty_streams(owned) {
             Ok(owned) => owned,
             Err(error_and_owned) => {
                 let (error, owned) = *error_and_owned;
@@ -3545,6 +3588,8 @@ impl PtySession {
             writer: Some(writer),
             close_io,
             interrupt,
+            #[cfg(unix)]
+            zsh_integration: owned.zsh_integration.take(),
         })
     }
 
@@ -3590,12 +3635,22 @@ impl PtySession {
             .openpty(size.to_portable())
             .map_err(|error| PtyError::Backend(error.to_string()))?;
 
+        #[cfg(unix)]
+        let (builder, zsh_integration) = zsh_integration::prepare(command);
+        #[cfg(not(unix))]
+        let builder = command.to_builder();
         let child = pair
             .slave
-            .spawn_command(command.to_builder())
+            .spawn_command(builder)
             .map_err(|error| PtyError::Backend(error.to_string()))?;
         drop(pair.slave);
-        let mut owned = match acquire_pty_streams(PtyOwnedProcess::new(child, pair.master)) {
+        let owned = PtyOwnedProcess::new(child, pair.master);
+        #[cfg(unix)]
+        let owned = PtyOwnedProcess {
+            zsh_integration,
+            ..owned
+        };
+        let mut owned = match acquire_pty_streams(owned) {
             Ok(owned) => owned,
             Err(error_and_owned) => {
                 let (error, owned) = *error_and_owned;
@@ -3633,6 +3688,8 @@ impl PtySession {
                 reader_thread: Some(reader_thread),
                 close_io,
                 master_close: None,
+                #[cfg(unix)]
+                _zsh_integration: owned.zsh_integration.take(),
             },
             input,
             timeout,
@@ -4408,6 +4465,8 @@ impl Drop for PtySession {
             master_close: None,
             reader_close: None,
             reader_owner: None,
+            #[cfg(unix)]
+            zsh_integration: self.zsh_integration.take(),
         }));
     }
 }

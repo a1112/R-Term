@@ -11,9 +11,7 @@ impl NativeWindowApp {
             .observed_pane_exit_statuses
             .remove(&(pane_id, runtime_generation));
         if pane_id == self.app_shell.active_pane_id() {
-            return self
-                .finish_active_runtime_after_exit()
-                .or(observed_status);
+            return self.finish_active_runtime_after_exit().or(observed_status);
         }
 
         self.cancel_ssh_runtime(pane_id);

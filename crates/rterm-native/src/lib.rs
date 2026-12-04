@@ -8,6 +8,12 @@ mod host;
 pub mod input;
 mod intent;
 mod layout;
+#[cfg(target_os = "macos")]
+pub mod macos_display_link;
+#[cfg(target_os = "macos")]
+pub mod macos_window;
+#[cfg(target_os = "macos")]
+pub mod macos_workspace;
 pub mod overlays;
 pub mod panes;
 pub mod persistence;
@@ -16,6 +22,8 @@ mod ports;
 mod presentation;
 mod state;
 pub mod tabs;
+#[cfg(target_os = "windows")]
+pub mod window_work_area_windows;
 
 pub use commands::CommandIntent;
 pub use controller::reduce;

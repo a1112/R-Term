@@ -3300,7 +3300,7 @@
         let app = NativeWindowApp::new(None);
         let effective = app.native_effective_config();
 
-        assert_eq!(effective.max_fps, 60);
+        assert_eq!(effective.max_fps, 120);
         assert_eq!(effective.animation_fps, 10);
     }
 
@@ -3356,8 +3356,8 @@
         let start = Instant::now();
 
         assert!(app.should_request_redraw_at(start));
-        assert!(!app.should_request_redraw_at(start + Duration::from_millis(15)));
-        assert!(app.should_request_redraw_at(start + Duration::from_millis(17)));
+        assert!(!app.should_request_redraw_at(start + Duration::from_millis(8)));
+        assert!(app.should_request_redraw_at(start + Duration::from_micros(8_334)));
 
         app.set_config_overrides(native_config_snapshot! {
             max_fps: Some(144),
@@ -3368,6 +3368,114 @@
         assert!(app.should_request_redraw_at(next));
         assert!(!app.should_request_redraw_at(next + Duration::from_millis(6)));
         assert!(app.should_request_redraw_at(next + Duration::from_millis(7)));
+
+        // A final update inside the rate-limit interval must wake the event
+        // loop even when there is no subsequent PTY input.
+        let mut app = NativeWindowApp::new(None);
+        app.frame_needs_full_repaint = false;
+        app.pending_frame_damage.clear();
+        let first = Instant::now();
+        assert_eq!(app.request_redraw_if_due(first), None);
+        let damage = DamageRegion::new(1, 2, 3, 1);
+        app.pending_frame_damage.push(damage);
+        let due = first + app.redraw_request_interval();
+        assert_eq!(
+            app.request_redraw_if_due(first + Duration::from_millis(1)),
+            Some(due)
+        );
+        assert!(!app.frame_needs_full_repaint);
+        assert_eq!(app.pending_frame_damage, vec![damage]);
+        assert_eq!(app.request_redraw_if_due(due), None);
+
+        // A transient UI change has no damage region, so retain it until the
+        // deferred request has actually been issued.
+        app.pending_frame_damage.clear();
+        assert_eq!(
+            app.request_redraw_if_due(due + Duration::from_millis(1)),
+            Some(due + app.redraw_request_interval())
+        );
+        assert!(app.frame_needs_full_repaint);
+        let late = Duration::from_millis(1);
+        let next = due + app.redraw_request_interval();
+        assert_eq!(app.request_redraw_if_due(next + late), None);
+        // Timer overshoot is carried into the next slot without reducing the
+        // long-running redraw cadence or generating a catch-up burst.
+        let following = next + app.redraw_request_interval();
+        assert_eq!(app.request_redraw_if_due(following), None);
+        // A larger timer overrun rebases to the actual request. It must not
+        // allow two requests nearly back-to-back while catching up.
+        let overrunning = following + app.redraw_request_interval() + Duration::from_millis(7);
+        assert_eq!(app.request_redraw_if_due(overrunning), None);
+        let old_next_slot = following + app.redraw_request_interval() * 2;
+        assert_eq!(
+            app.request_redraw_if_due(old_next_slot),
+            Some(overrunning + app.redraw_request_interval())
+        );
+        let after_idle = overrunning + Duration::from_secs(1);
+        assert_eq!(app.request_redraw_if_due(after_idle), None);
+        assert_eq!(
+            app.request_redraw_if_due(after_idle + late),
+            Some(after_idle + app.redraw_request_interval())
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            // The PTY-only tolerance must stay within the final sixth of the
+            // scheduled interval and keep the planned slot as its anchor.
+            let first = Instant::now();
+            let interval = app.redraw_request_interval();
+            let deadline = first + interval;
+            let threshold = deadline - interval / 6;
+            assert_eq!(super::v2_redraw_early_deadline(None, threshold, interval), None);
+            assert_eq!(
+                super::v2_redraw_early_deadline(
+                    Some(first),
+                    threshold - Duration::from_nanos(1),
+                    interval,
+                ),
+                None
+            );
+            assert_eq!(
+                super::v2_redraw_early_deadline(Some(first), threshold, interval),
+                Some(deadline)
+            );
+            assert_eq!(super::v2_redraw_early_deadline(Some(first), deadline, interval), None);
+            assert_eq!(
+                super::v2_redraw_early_deadline(Some(deadline), deadline + Duration::from_millis(1), interval),
+                None
+            );
+            assert_eq!(
+                super::v2_redraw_early_deadline(Some(deadline), deadline + interval - interval / 6, interval),
+                Some(deadline + interval)
+            );
+
+            let first_display = 100.0;
+            assert!(super::display_target_due(None, first_display, 120));
+            assert!(super::display_target_due(Some(first_display), first_display + 1.0 / 120.0 - 0.000_001, 120));
+            assert!(!super::display_target_due(Some(first_display), first_display + 1.0 / 120.0, 30));
+            assert!(super::display_target_due(Some(first_display), first_display + 1.0 / 30.0, 30));
+            assert!(super::display_target_due(Some(first_display), first_display - 1.0, 120));
+            assert_eq!(super::display_refresh_pulse_budget(None), 1);
+            assert_eq!(super::display_refresh_pulse_budget(Some(std::ffi::OsStr::new("0"))), 1);
+            assert_eq!(super::display_refresh_pulse_budget(Some(std::ffi::OsStr::new("1"))), 3);
+
+            let previous = 100.0;
+            let period = 1.0 / 120.0;
+            let target = previous + period;
+            let within_window = target - 0.001;
+            assert_eq!(super::late_display_target(None, within_window, previous, target, 120), None);
+            assert_eq!(super::late_display_target(Some(previous), within_window, previous, target, 120), Some(target));
+            assert_eq!(super::late_display_target(Some(target), within_window, previous, target, 120), Some(target + period));
+            assert_eq!(super::late_display_target(Some(target + period), within_window, previous, target, 120), None);
+            assert_eq!(super::late_display_target(Some(target), target - 0.003, previous, target, 120), None);
+            assert_eq!(super::late_display_target(Some(target), target + 0.003, previous, target, 120), None);
+            assert_eq!(super::late_display_target(Some(target), within_window, previous, target, 30), None);
+            assert_eq!(super::late_display_target(Some(target), f64::NAN, previous, target, 120), None);
+            assert!(super::display_pulse_reserved(Some(target + period), target));
+            assert!(super::display_pulse_reserved(Some(target + period), target + period - 0.000_001));
+            assert!(!super::display_pulse_reserved(Some(target + period), target + 2.0 * period));
+            assert!(!super::display_pulse_reserved(Some(target + period), target - 1.0));
+        }
     }
 
     #[test]
@@ -3381,6 +3489,88 @@
         app.rendered_frames = 10;
         assert!(!app.frame_limit_redraw_pending());
         assert!(!NativeWindowApp::new(None).frame_limit_redraw_pending());
+    }
+
+    #[test]
+    fn window_app_does_not_reserve_another_slot_while_redraw_is_queued() {
+        let mut app = NativeWindowApp::new(None);
+        let first = Instant::now();
+        let interval = app.redraw_request_interval();
+        let deadline = first + interval;
+        let dirty = DamageRegion::new(1, 2, 3, 1);
+        app.frame_needs_full_repaint = false;
+        app.pending_frame_damage.clear();
+        app.pending_frame_damage.push(dirty);
+        // Simulate the winit request queued at `first` but not dispatched yet.
+        app.last_redraw_request_at = Some(first);
+        app.cadence_redraw_queued = true;
+        #[cfg(target_os = "macos")]
+        {
+            let early = deadline - interval / 6;
+            assert_eq!(
+                super::v2_unqueued_early_redraw_deadline(
+                    false,
+                    app.last_redraw_request_at,
+                    early,
+                    interval,
+                ),
+                Some(deadline),
+            );
+            assert_eq!(
+                super::v2_unqueued_early_redraw_deadline(
+                    app.cadence_redraw_queued,
+                    app.last_redraw_request_at,
+                    early,
+                    interval,
+                ),
+                None,
+            );
+        }
+        // Even a normal request past the deadline coalesces into that pending
+        // draw, without consuming the next scheduled slot.
+        let overdue = deadline + Duration::from_millis(1);
+        assert_eq!(app.request_redraw_if_due(overdue), None);
+        assert_eq!(app.last_redraw_request_at, Some(first));
+        assert_eq!(app.pending_frame_damage, vec![dirty]);
+        assert!(!app.frame_needs_full_repaint);
+
+        app.acknowledge_cadence_redraw();
+        assert_eq!(app.request_redraw_if_due(overdue), None);
+        assert_eq!(app.last_redraw_request_at, Some(deadline));
+
+        // An early request also owns just one slot until its draw is handled.
+        app.cadence_redraw_queued = true;
+        let following = deadline + interval;
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                super::v2_unqueued_early_redraw_deadline(
+                    app.cadence_redraw_queued,
+                    app.last_redraw_request_at,
+                    following - interval / 6,
+                    interval,
+                ),
+                None,
+            );
+        }
+        app.request_animation_redraw_if_due(following);
+        assert_eq!(app.last_animation_redraw_request_at, None);
+        assert_eq!(app.request_redraw_if_due(following), None);
+        assert_eq!(app.last_redraw_request_at, Some(deadline));
+        app.acknowledge_cadence_redraw();
+        assert_eq!(app.request_redraw_if_due(following), None);
+        assert_eq!(app.last_redraw_request_at, Some(following));
+
+        // Another window retains an independent cadence and a transient
+        // request without damage stays dirty until the queued draw arrives.
+        app.cadence_redraw_queued = true;
+        let mut other = NativeWindowApp::new(None);
+        assert_eq!(other.request_redraw_if_due(first), None);
+        assert_eq!(other.last_redraw_request_at, Some(first));
+        app.pending_frame_damage.clear();
+        app.frame_needs_full_repaint = false;
+        assert_eq!(app.request_redraw_if_due(following), None);
+        assert!(app.frame_needs_full_repaint);
     }
 
     #[test]

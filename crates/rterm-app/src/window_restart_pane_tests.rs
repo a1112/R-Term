@@ -211,8 +211,7 @@ fn window_manager_ignores_events_from_retired_pane_runtime_generation() {
     assert_ne!(active_generation, retired_generation);
     let current_ssh_cancellation = Arc::new(AtomicBool::new(false));
     let (current_ssh_sender, _current_ssh_receiver) = std::sync::mpsc::channel();
-    app.ssh_writer_senders
-        .insert(pane_id, current_ssh_sender);
+    app.ssh_writer_senders.insert(pane_id, current_ssh_sender);
     app.ssh_writer_cancellations
         .insert(pane_id, Arc::clone(&current_ssh_cancellation));
     let mut manager = NativeWindowManager::new(app);

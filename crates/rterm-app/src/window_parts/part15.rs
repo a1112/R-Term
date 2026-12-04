@@ -1347,7 +1347,9 @@ fn integrated_title_button_default_tab_bar_label(
     }
 }
 
-const fn native_pane_split_direction(direction: SplitDirection) -> rterm_native::PaneSplitDirection {
+const fn native_pane_split_direction(
+    direction: SplitDirection,
+) -> rterm_native::PaneSplitDirection {
     match direction {
         SplitDirection::Left => rterm_native::PaneSplitDirection::Left,
         SplitDirection::Right => rterm_native::PaneSplitDirection::Right,
@@ -1604,10 +1606,13 @@ fn write_tab_bar_ansi_styled_segment(
 }
 
 fn tab_bar_ansi_visible_width(text: &str) -> usize {
-    tab_bar_ansi_text_cells(text, tab_bar_segment_style(Color::Default, Color::Default, false))
-        .iter()
-        .map(TabBarTextCell::width)
-        .sum()
+    tab_bar_ansi_text_cells(
+        text,
+        tab_bar_segment_style(Color::Default, Color::Default, false),
+    )
+    .iter()
+    .map(TabBarTextCell::width)
+    .sum()
 }
 
 fn tab_bar_ansi_plain_text(text: &str) -> String {
@@ -1663,16 +1668,15 @@ fn tab_bar_truncate_left(text: &str, max_width: usize) -> String {
         width = width.saturating_add(cell_width);
         kept.push(cell.text);
     }
-    kept.into_iter().rev().fold(String::new(), |mut output, text| {
-        output.push_str(&text);
-        output
-    })
+    kept.into_iter()
+        .rev()
+        .fold(String::new(), |mut output, text| {
+            output.push_str(&text);
+            output
+        })
 }
 
-fn tab_bar_ansi_text_cells(
-    text: &str,
-    base_style: TabBarSegmentStyle,
-) -> Vec<TabBarTextCell> {
+fn tab_bar_ansi_text_cells(text: &str, base_style: TabBarSegmentStyle) -> Vec<TabBarTextCell> {
     let mut style = base_style;
     tab_bar_ansi_text_cells_with_style(text, base_style, &mut style)
 }
@@ -2494,8 +2498,44 @@ fn window_reload_configuration_shortcut_with_preference(
     ctrl_shift_r || super_r
 }
 
+#[cfg(test)]
 fn window_toggle_full_screen_shortcut(key: &Key, modifiers: ModifiersState) -> bool {
-    modifiers == ModifiersState::ALT && matches!(key, Key::Named(NamedKey::Enter))
+    window_toggle_full_screen_shortcut_with_physical_key(key, None, modifiers)
+}
+
+fn window_toggle_full_screen_shortcut_with_physical_key(
+    key: &Key,
+    physical_key: Option<PhysicalKey>,
+    modifiers: ModifiersState,
+) -> bool {
+    (modifiers == ModifiersState::ALT && matches!(key, Key::Named(NamedKey::Enter)))
+        || (cfg!(target_os = "macos")
+            && modifiers == (ModifiersState::CONTROL | ModifiersState::SUPER)
+            && (physical_key == Some(PhysicalKey::Code(WinitKeyCode::KeyF))
+                || matches!(key, Key::Character(character) if character.eq_ignore_ascii_case("f"))))
+}
+
+fn window_cycle_shortcut(
+    key: &Key,
+    physical_key: PhysicalKey,
+    modifiers: ModifiersState,
+) -> Option<isize> {
+    if physical_key != PhysicalKey::Code(WinitKeyCode::Backquote)
+        && !matches!(key, Key::Character(character) if character == "`" || character == "~")
+    {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        if modifiers == ModifiersState::SUPER {
+            return Some(1);
+        }
+        if modifiers == (ModifiersState::SUPER | ModifiersState::SHIFT) {
+            return Some(-1);
+        }
+    } else if modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT) {
+        return Some(1);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -3143,16 +3183,19 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowManager {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.materialize_startup_app(event_loop) {
             eprintln!("window error: {error}");
+            self.session_path = None;
             event_loop.exit();
             return;
         }
 
         if let Err(error) = self.materialize_pending_apps(event_loop) {
             eprintln!("window error: {error}");
+            self.session_path = None;
             event_loop.exit();
             return;
         }
         self.refresh_tab_transfer_targets();
+        self.schedule_window_session_save();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WindowUserEvent) {
@@ -3200,11 +3243,33 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowManager {
             return;
         }
 
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            self.schedule_window_session_save();
+        }
         self.refresh_tab_transfer_targets();
         let Some(mut app) = self.windows.remove(&window_id) else {
             return;
         };
-        app.window_event(event_loop, window_id, event);
+        if matches!(
+            &event,
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed
+        ) || matches!(
+            &event,
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } | WindowEvent::Ime(winit::event::Ime::Commit(_))
+        ) {
+            self.record_window_session_focus(app.app_window_id);
+        }
+        app.handle_native_window_event(event_loop, window_id, event);
         self.collect_pending_window_apps_from_app(&mut app);
         let activate_window_request = app.take_activate_window_request();
         let application_hide_requested = app.take_application_hide_request();
@@ -3249,6 +3314,8 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowManager {
 
         let mut closed_windows = Vec::new();
         for (window_id, app) in &mut self.windows {
+            #[cfg(target_os = "macos")]
+            app.drain_desktop_workspace();
             match app.poll_active_v2_runtime() {
                 Ok(Some(true)) => closed_windows.push(*window_id),
                 Ok(Some(false) | None) => {}
@@ -3268,8 +3335,17 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowManager {
         }
 
         let now = Instant::now();
-        let mut next_frame_limit_redraw = None;
+        // AppKit can transfer key status between windows while tearing down the
+        // application. Capture platform focus at the normal event-loop boundary.
+        self.record_settled_window_session_focus();
+        let mut next_frame_limit_redraw = self.poll_window_session_save(now);
         for app in self.windows.values_mut() {
+            if let Some(deadline) = app.poll_native_window_geometry_save(now) {
+                next_frame_limit_redraw = Some(
+                    next_frame_limit_redraw
+                        .map_or(deadline, |earliest: Instant| earliest.min(deadline)),
+                );
+            }
             if let Some(deadline) = app.diagnostic_hold_deadline() {
                 if now >= deadline {
                     event_loop.exit();
@@ -3292,8 +3368,13 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowManager {
             regular_redraw_needed |= app.expire_leader_key_if_due(now);
 
             let animation_active = app.has_active_animation_at(now);
-            if regular_redraw_needed || (animation_changed && !animation_active) {
-                app.request_redraw_if_due(now);
+            if (regular_redraw_needed || (animation_changed && !animation_active))
+                && let Some(deadline) = app.request_redraw_if_due(now)
+            {
+                next_frame_limit_redraw = Some(
+                    next_frame_limit_redraw
+                        .map_or(deadline, |earliest: Instant| earliest.min(deadline)),
+                );
             }
             if animation_active {
                 app.request_animation_redraw_if_due(now);
@@ -3328,6 +3409,7 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowManager {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.finish_window_session();
         self.shutdown_gpu_for_application_exit();
     }
 }
@@ -3338,7 +3420,7 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowApp {
             return;
         }
 
-        if let Err(error) = self.create_window(event_loop) {
+        if let Err(error) = self.create_window(event_loop, 0) {
             eprintln!("window error: {error}");
             event_loop.exit();
             return;
@@ -3370,6 +3452,10 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowApp {
             WindowUserEvent::RuntimeWakeWindow { .. } => {
                 self.handle_runtime_wake_window(event_loop);
             }
+            #[cfg(target_os = "macos")]
+            WindowUserEvent::DisplayRefresh { generation, target, .. } => {
+                self.handle_display_refresh(generation, target);
+            }
             WindowUserEvent::DeferredGpuInitialized {
                 generation,
                 outcome,
@@ -3392,9 +3478,7 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowApp {
                     return;
                 }
 
-                if pane_id == self.app_shell.active_pane_id()
-                    && self.window.is_some()
-                {
+                if pane_id == self.app_shell.active_pane_id() && self.window.is_some() {
                     self.update_ime_cursor_area();
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -3518,114 +3602,13 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowApp {
         self.shutdown_gpu_after_native_window_close();
     }
 
-    #[allow(clippy::too_many_lines)]
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
+        window_id: winit::window::WindowId,
         event: WindowEvent,
     ) {
-        match event {
-            WindowEvent::CloseRequested => {
-                self.handle_window_close_requested();
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if let Err(error) = self.handle_keyboard_input(&event) {
-                    eprintln!("PTY input error: {error}");
-                    event_loop.exit();
-                    return;
-                }
-                self.update_ime_cursor_area();
-            }
-            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
-                if let Err(error) = self.handle_ime_commit(&text) {
-                    eprintln!("PTY IME input error: {error}");
-                    event_loop.exit();
-                }
-            }
-            WindowEvent::Ime(winit::event::Ime::Preedit(text, _cursor)) => {
-                self.handle_ime_preedit(&text);
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
-                if !self.modifiers.contains(ModifiersState::ALT) {
-                    self.left_alt_pressed = false;
-                    self.right_alt_pressed = false;
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let previous_tab_bar_hover = self.tab_bar_hover_column();
-                if let Err(error) = self.handle_cursor_moved(position) {
-                    eprintln!("PTY mouse error: {error}");
-                    event_loop.exit();
-                } else if previous_tab_bar_hover != self.tab_bar_hover_column()
-                    && let Some(window) = &self.window
-                {
-                    // The tab bar is rendered into the terminal snapshot, so
-                    // AppKit does not invalidate it automatically on pointer
-                    // motion.  Repaint only when the hover target changes;
-                    // this keeps close/new-tab feedback responsive without
-                    // turning every mouse move into a full frame request.
-                    window.request_redraw();
-                }
-            }
-            WindowEvent::CursorLeft { .. } => {
-                let was_tab_bar_hovered = self.tab_bar_hover_column().is_some();
-                self.handle_cursor_left();
-                if was_tab_bar_hovered && let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if let Err(error) = self.handle_mouse_input(state, button) {
-                    eprintln!("PTY mouse error: {error}");
-                    event_loop.exit();
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => match self.handle_window_mouse_wheel(delta) {
-                Ok(true) => {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!("PTY mouse error: {error}");
-                    event_loop.exit();
-                }
-            },
-            WindowEvent::DroppedFile(path) => {
-                if let Err(error) = self.handle_dropped_file_path(&path) {
-                    eprintln!("PTY dropped file error: {error}");
-                    event_loop.exit();
-                }
-            }
-            WindowEvent::Moved(position) => {
-                self.handle_window_moved(position);
-            }
-            WindowEvent::Resized(size) => {
-                if let Err(error) = self.handle_window_resize(size) {
-                    eprintln!("resize error: {error}");
-                    event_loop.exit();
-                } else {
-                    self.update_ime_cursor_area();
-                }
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.apply_window_scale_factor(startup_window_scale_factor(
-                    self.diagnostic_scale_override_enabled(),
-                    scale_factor,
-                ));
-                self.update_ime_cursor_area();
-            }
-            WindowEvent::RedrawRequested => {
-                self.draw_frame(event_loop);
-            }
-            _ => {}
-        }
+        self.handle_native_window_event(event_loop, window_id, event);
         if self.event_loop_exit_requested() {
             event_loop.exit();
         }
@@ -3633,6 +3616,9 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        self.drain_desktop_workspace();
+        let geometry_deadline = self.poll_native_window_geometry_save(now);
         let mut regular_redraw_needed =
             self.frame_needs_full_repaint || !self.pending_frame_damage.is_empty();
         regular_redraw_needed |= self.frame_limit_refresh_pending();
@@ -3648,13 +3634,23 @@ impl ApplicationHandler<WindowUserEvent> for NativeWindowApp {
         crate::functional_observer::publish(self.functional_observer_snapshot());
 
         let animation_active = self.has_active_animation_at(now);
-        if regular_redraw_needed || (animation_changed && !animation_active) {
-            self.request_redraw_if_due(now);
-        }
+        let redraw_deadline = if regular_redraw_needed || (animation_changed && !animation_active) {
+            self.request_redraw_if_due(now)
+        } else {
+            None
+        };
         if animation_active {
             self.request_animation_redraw_if_due(now);
         }
-        if let Some(deadline) = self.frame_limit_redraw_deadline(now) {
+        let deadline = [
+            geometry_deadline,
+            redraw_deadline,
+            self.frame_limit_redraw_deadline(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(deadline) = deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -3761,7 +3757,11 @@ fn resolve_ssh_gui_openssh_target(
         let Some(key) = parts.next() else {
             continue;
         };
-        let Some(value) = parts.next().map(str::trim).filter(|value| !value.is_empty()) else {
+        let Some(value) = parts
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
             continue;
         };
         match key.to_ascii_lowercase().as_str() {
@@ -3782,10 +3782,17 @@ fn resolve_ssh_gui_openssh_target(
                 .or_else(|| std::env::var("USER").ok())
         })
         .filter(|username| !username.trim().is_empty())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "OpenSSH target has no username"))?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OpenSSH target has no username",
+            )
+        })?;
     let port = launch.port().or(port).unwrap_or(22);
     if host.trim().is_empty() || port == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid OpenSSH host or port").into());
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid OpenSSH host or port").into(),
+        );
     }
     Ok((username, host, port))
 }
@@ -3812,11 +3819,9 @@ fn parse_ssh_gui_target(target: &str) -> Result<(String, String, u16), Box<dyn E
 
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, suffix)) = bracketed.split_once(']') else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid bracketed SSH host",
-            )
-            .into());
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid bracketed SSH host").into(),
+            );
         };
         let port = suffix
             .strip_prefix(':')
@@ -3857,7 +3862,8 @@ fn ssh_known_hosts_path() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE");
     #[cfg(not(target_os = "windows"))]
     let home = std::env::var_os("HOME");
-    home.map(PathBuf::from).map(|home| home.join(".ssh").join("known_hosts"))
+    home.map(PathBuf::from)
+        .map(|home| home.join(".ssh").join("known_hosts"))
 }
 
 fn pty_command_matches_default_shell(command: &PtyCommand) -> bool {
@@ -4137,13 +4143,13 @@ mod window_runtime_hub_tests;
 #[path = "../window_inspect_pane_tests.rs"]
 mod window_inspect_pane_tests;
 
+#[path = "../window_runtime_exit.rs"]
+mod window_runtime_exit;
 #[path = "../window_runtime_v2.rs"]
 mod window_runtime_v2;
 #[cfg(feature = "ssh")]
 #[path = "../window_ssh_gui.rs"]
 mod window_ssh_gui;
-#[path = "../window_runtime_exit.rs"]
-mod window_runtime_exit;
 
 #[path = "../window_state_report.rs"]
 mod window_state_report;

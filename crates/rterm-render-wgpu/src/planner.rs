@@ -344,6 +344,10 @@ impl GpuFramePlanner {
             state.animation_elapsed_ms,
         );
         for cell in snapshot.iter_cells() {
+            let decorated = !cell.conceal
+                && (effective_underline_style(cell) != UnderlineStyle::None
+                    || cell.overline
+                    || cell.strikethrough);
             let (foreground, background) = effective_cell_colors(
                 cell,
                 state.bold_brightens_ansi_colors,
@@ -352,6 +356,9 @@ impl GpuFramePlanner {
                 state.ansi_palette,
                 state.indexed_palette,
             );
+            if background == state.default_background && !decorated {
+                continue;
+            }
             let cell_rect = gpu::PixelRect::new(
                 geometry
                     .content_x
@@ -366,11 +373,10 @@ impl GpuFramePlanner {
                 continue;
             };
             if background != state.default_background {
-                graph.push_quad(gpu::GpuQuad::new(
-                    gpu::GpuLayer::CellBackground,
-                    cell_rect,
-                    background,
-                ));
+                graph.push_cell_background(cell_rect, background);
+            }
+            if !decorated {
+                continue;
             }
             push_gpu_text_decorations(
                 &mut graph,

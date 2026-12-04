@@ -15,12 +15,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable
 
 
 SHA1 = re.compile(r"^[0-9a-f]{40}$")
-FORBIDDEN_PRODUCT_ROOTS = (
+CURRENT_PRODUCT_ROOTS = (
     "crates/rterm-app",
     "crates/rterm-config",
     "crates/rterm-core",
@@ -33,8 +33,11 @@ FORBIDDEN_PRODUCT_ROOTS = (
     "crates/rterm-ssh",
     "crates/rterm-test-support",
     "crates/rterm-web",
-    "tauri",
 )
+FORMER_PRODUCT_ROOTS = tuple(
+    root.replace("crates/rterm-", "crates/rssh-", 1) for root in CURRENT_PRODUCT_ROOTS
+)
+FORBIDDEN_PRODUCT_ROOTS = CURRENT_PRODUCT_ROOTS + FORMER_PRODUCT_ROOTS + ("tauri",)
 
 
 class RehearsalError(RuntimeError):
@@ -63,14 +66,18 @@ def validate_overlay_path(value: str) -> str:
     if (
         not value
         or path.is_absolute()
-        or value in (".", "..")
+        or path == PurePosixPath(".")
         or ".." in path.parts
         or "\\" in value
+        or PureWindowsPath(value).drive
     ):
         raise RehearsalError(f"refusing overlay path outside repository: {value}")
     normalized = path.as_posix()
+    ownership_path = normalized.casefold()
     if any(
-        normalized == root or normalized.startswith(f"{root}/")
+        ownership_path == root
+        or ownership_path.startswith(f"{root}/")
+        or root.startswith(f"{ownership_path}/")
         for root in FORBIDDEN_PRODUCT_ROOTS
     ):
         raise RehearsalError(f"refusing overlay path owned by R-Term product code: {value}")
@@ -120,9 +127,13 @@ def clone_at(source: Path, destination: Path, commit: str) -> None:
 
 
 def overlay_paths(source: Path, consumer: Path, paths: Iterable[str]) -> None:
+    source = source.resolve()
+    consumer = consumer.resolve()
     for relative in paths:
         source_path = source / relative
         destination = consumer / relative
+        if source_path.resolve() != source_path or destination.resolve() != destination:
+            raise RehearsalError(f"refusing overlay path through a filesystem link: {relative}")
         if not source_path.exists():
             raise RehearsalError(f"overlay source path is missing: {relative}")
         if destination.is_dir():

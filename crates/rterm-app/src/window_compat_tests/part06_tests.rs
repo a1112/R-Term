@@ -4106,21 +4106,79 @@
         let mut app = NativeWindowApp::new(None);
         app.status_update_interval = Duration::from_millis(1_000);
         app.update_status_handler = Box::new(move |_event| {
-            *recorded.lock().unwrap() += 1;
+            let mut calls = recorded.lock().unwrap();
+            *calls += 1;
             NativeWindowStatusUpdate {
                 left_status: None,
-                right_status: None,
+                right_status: (*calls > 1).then(|| "status".to_string()),
             }
         });
 
         let started = Instant::now();
 
-        assert!(app.dispatch_update_status_if_due(started));
+        assert!(!app.dispatch_update_status_if_due(started));
         assert!(!app.dispatch_update_status_if_due(started + Duration::from_millis(999)));
         assert_eq!(*calls.lock().unwrap(), 1);
 
         assert!(app.dispatch_update_status_if_due(started + Duration::from_millis(1_000)));
         assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(!app.dispatch_update_status_if_due(started + Duration::from_millis(2_000)));
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn window_app_blink_with_no_rendered_targets_keeps_the_frame_clean() {
+        let mut app = NativeWindowApp::new(None);
+        app.handle_pty_output(b"\x1b[?12h\x1b[?25l\x1b[0mterminal text")
+            .unwrap();
+        assert!(app.snapshot.cursor().is_none());
+        app.frame_needs_full_repaint = false;
+        app.pending_frame_damage.clear();
+        let started = Instant::now();
+
+        assert!(!app.update_cursor_blink_phase_if_due(started));
+        assert!(!app.update_text_blink_phase_if_due(started));
+        let later = started + Duration::from_millis(125);
+        assert!(!app.update_cursor_blink_phase_if_due(later));
+        assert!(!app.update_text_blink_phase_if_due(later));
+        assert_ne!(app.cursor_blink_opacity_alpha, u8::MAX);
+        assert_ne!(app.text_blink_opacity_alpha, u8::MAX);
+        assert_ne!(app.rapid_text_blink_opacity_alpha, u8::MAX);
+        assert!(!app.frame_needs_full_repaint);
+        assert!(app.pending_frame_damage.is_empty());
+        assert!(!app.has_active_animation_at(later));
+    }
+
+    #[test]
+    fn window_app_text_blink_tracks_split_tab_and_zoom_visibility() {
+        let mut app = NativeWindowApp::new(None);
+        let original = app.active_pane_id();
+        app.handle_pty_output(b"\x1b[?25l\x1b[5mA").unwrap();
+        assert!(app.has_active_text_blink_animation());
+
+        app.dispatch_app_action(AppAction::SplitPane {
+            pane: original,
+            direction: SplitDirection::Right,
+            launch: None,
+        }).unwrap();
+        let split = app.active_pane_id();
+        assert_ne!(split, original);
+        assert!(app.has_active_text_blink_animation());
+
+        app.dispatch_app_action(AppAction::SetPaneZoomState {
+            pane: split,
+            zoomed: true,
+        }).unwrap();
+        assert!(!app.has_active_text_blink_animation());
+
+        app.dispatch_app_action(AppAction::SetPaneZoomState {
+            pane: split,
+            zoomed: false,
+        }).unwrap();
+        assert!(app.has_active_text_blink_animation());
+
+        app.dispatch_app_action(AppAction::NewTab { launch: None }).unwrap();
+        assert!(!app.has_active_text_blink_animation());
     }
 
     #[test]

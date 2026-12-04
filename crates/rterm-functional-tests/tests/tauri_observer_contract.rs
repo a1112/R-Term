@@ -103,14 +103,15 @@ fn tauri_close_snapshot_cannot_be_overwritten_by_late_web_publication() {
 }
 
 #[test]
-fn closing_the_main_window_drives_backend_cleanup_and_app_exit() {
+fn closing_the_last_window_drives_observer_cleanup_and_app_exit() {
     let backend =
         fs::read_to_string(root().join("tauri/src-tauri/src/lib.rs")).expect("Tauri backend");
     let normalized = backend.split_whitespace().collect::<Vec<_>>().join(" ");
 
     assert!(backend.contains("tauri::WindowEvent::CloseRequested"));
-    assert!(backend.contains("label == \"main\""));
-    assert!(normalized.contains("let (main_window_close_requested, defer_main_window_close)"));
+    assert!(normalized.contains("is_terminal_window_label(label)"));
+    assert!(normalized.contains("app_handle.webview_windows().len() == 1"));
+    assert!(normalized.contains("let defer_main_window_close ="));
     assert!(normalized.contains(
         "let defer_main_window_close = app_handle.try_state::<FunctionalObserverState>().is_some()"
     ));
@@ -122,10 +123,11 @@ fn closing_the_main_window_drives_backend_cleanup_and_app_exit() {
     assert!(backend.contains("destroy_main_window_or_exit"));
     assert!(backend.contains("window.destroy()"));
     assert!(backend.contains("app_handle.exit(0)"));
+    assert!(normalized.contains("RunEvent::ExitRequested { .. } | RunEvent::Exit"));
 }
 
 #[test]
-fn production_close_uses_tauri_default_window_destruction() {
+fn production_geometry_close_and_observer_close_use_separate_paths() {
     let backend =
         fs::read_to_string(root().join("tauri/src-tauri/src/lib.rs")).expect("Tauri backend");
     let close_handler = backend
@@ -154,7 +156,18 @@ fn production_close_uses_tauri_default_window_destruction() {
     assert!(normalized.contains(
         "#[cfg(not(feature = \"functional-test-observer\"))] let defer_main_window_close = false;"
     ));
-    assert!(!close_handler.contains("if main_window_close_requested {"));
+    let geometry_guard = close_handler
+        .find("#[cfg(not(feature = \"functional-test-observer\"))]")
+        .expect("production-only geometry handling");
+    let window_number = close_handler
+        .find("let Some(number) = terminal_window_number(label)")
+        .expect("resolve the closing window before updating its saved session");
+    let geometry_close = close_handler
+        .find("geometry.close(number)")
+        .expect("queue the identified window close");
+    assert!(geometry_guard < window_number);
+    assert!(window_number < geometry_close);
+    assert!(geometry_close < prevent_close);
 }
 
 #[test]

@@ -62,10 +62,12 @@ fi
 mkdir -p "$package_root/examples" "$package_root/licenses/fonts/LICENSES"
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+zsh_highlighting_license="$repository_root/crates/rterm-pty/vendor/zsh-syntax-highlighting/COPYING.md"
 binary_relative=rterm
 if [[ "$platform" == macos ]]; then
-  mkdir -p "$package_root/R-Term.app/Contents/MacOS"
+  mkdir -p "$package_root/R-Term.app/Contents/MacOS" "$package_root/R-Term.app/Contents/Resources/licenses"
   install -m 0755 "$binary" "$package_root/R-Term.app/Contents/MacOS/rterm"
+  install -m 0644 "$zsh_highlighting_license" "$package_root/R-Term.app/Contents/Resources/licenses/zsh-syntax-highlighting.md"
   sed -e "s/__VERSION__/$version/g" -e "s/__ARCHITECTURE__/$bundle_arch/g" \
     "$repository_root/packaging/Info.plist" > "$package_root/R-Term.app/Contents/Info.plist"
   binary_relative=R-Term.app/Contents/MacOS/rterm
@@ -86,6 +88,7 @@ install -m 0644 "$repository_root/NOTICE" "$package_root/NOTICE"
 install -m 0644 "$repository_root/examples/rterm-profiles.toml" "$package_root/examples/rterm-profiles.toml"
 install -m 0644 "$repository_root/tests/fixtures/fonts/"LICENSES/* "$package_root/licenses/fonts/LICENSES/"
 install -m 0644 "$repository_root/tests/fixtures/fonts/MANIFEST.tsv" "$package_root/licenses/fonts/MANIFEST.tsv"
+install -m 0644 "$zsh_highlighting_license" "$package_root/licenses/zsh-syntax-highlighting.md"
 
 signing_status=pending-protected-signing
 if ((unsigned)); then signing_status=unsigned; fi
@@ -104,9 +107,13 @@ for path in sorted(p for p in root.rglob('*') if p.is_file()):
 required_files = [
     sys.argv[7], 'rterm-console.sh', 'README.md', 'LICENSE', 'NOTICE',
     'examples/rterm-profiles.toml', 'licenses/fonts/MANIFEST.tsv',
+    'licenses/zsh-syntax-highlighting.md',
 ]
 if sys.argv[3].startswith('macos-'):
-    required_files.extend(['rterm', 'R-Term.app/Contents/Info.plist'])
+    required_files.extend([
+        'rterm', 'R-Term.app/Contents/Info.plist',
+        'R-Term.app/Contents/Resources/licenses/zsh-syntax-highlighting.md',
+    ])
 manifest = {
     'schema_version': 1,
     'package': {'name': 'R-Term', 'version': sys.argv[6], 'source_commit': sys.argv[9]},

@@ -38,7 +38,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../web/dist": "web/dist"
+      "../../web/dist": "web/dist",
+      "../../crates/rterm-pty/vendor/zsh-syntax-highlighting/COPYING.md": "licenses/zsh-syntax-highlighting.md"
     }
   }
 }

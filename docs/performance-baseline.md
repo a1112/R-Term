@@ -1,14 +1,15 @@
 # Performance Baseline and Gates
 
-This document is the source of truth for the terminal benchmark budgets enforced
-by CI and release workflows.
+This document records terminal benchmark budgets, historical measurements and
+the contracts in the archived performance workflows. The active independence
+workflow runs the batched scroll-prune regression. See the
+[active workflow](../.github/workflows/windows.yml).
 
 ## Verification status (2026-08-02)
 
-R-SSH's production native-window path presents through direct `wgpu`. The fixed
-`bench --json` render sample documented here still uses the CPU/offscreen
-`PixelRenderer`, however, so its render p95 is a regression proxy rather than
-evidence for GPU present latency or input-to-present latency.
+At this historical baseline, the native-window path used direct `wgpu`.
+The fixed `bench --json` render sample used the CPU/offscreen `PixelRenderer`,
+which measures render work before GPU presentation and input-to-present timing.
 
 The following fixed-command observations were collected from commit
 `83ade73a9d11e165dc66e82e8f6ca1b910c2946c` and are **verified locally on
@@ -25,19 +26,13 @@ certification: the local plain workload was below the approved 5 MiB/s design
 budget, and the query workload's chunk p95 was above the 2 ms stabilization
 target. The CPU/offscreen render values also do not measure the displayed frame.
 
-Current evidence status is:
-
-- **verified locally on Windows x64**: the two observations above and their
-  deterministic clone, relocation, and scanner counters;
-- **defined in hosted workflow but not run in this local session**: the
-  pull-request `deterministic-performance` job in
-  [`.github/workflows/ci.yml`](../.github/workflows/ci.yml);
-- **requires protected/self-hosted environment**: the fixed-machine release gate
-  in [`.github/workflows/release.yml`](../.github/workflows/release.yml), including
-  its protected baseline variables and reviewer-controlled environment;
-- **not yet evidenced**: a hosted or protected performance result for exact
-  commit `83ade73a9d11e165dc66e82e8f6ca1b910c2946c`, plus GPU-present and
-  input-to-present latency budgets.
+The two Windows x64 observations include deterministic clone, relocation and
+scanner counters. The archived pull-request template records the
+`deterministic-performance` job, and the archived release template records the
+fixed-machine gate and its protected baseline. Exact-commit hosted performance,
+GPU-present and input-to-present evidence remains open. See the
+[archived CI template](trial/legacy-workflows/ci.yml) and
+[archived Release template](trial/legacy-workflows/release.yml).
 
 The cross-requirement evidence ledger is maintained in
 [`production-parity-verification.md`](production-parity-verification.md).
@@ -63,21 +58,17 @@ not a GPU present or input-to-present measurement. Direct `wgpu` presentation is
 implemented in the production native-window path, but the corresponding
 GPU-present and input-to-present performance gates are **not yet evidenced**.
 
-`metadata_rebase_batches` is cumulative across a benchmark run, so it must not
-be compared with `1` as a run-wide threshold. Hosted CI runs
-`batched_scroll_prune_matches_incremental_prune`, which proves that one batched
-prune performs one rebase, and verifies that benchmark JSON keeps the cumulative
-field observable.
+`metadata_rebase_batches` accumulates across a benchmark run. The active
+workflow runs `batched_scroll_prune_matches_incremental_prune`, which checks
+that a single batched prune performs one rebase.
 
 ## Hosted Pull-Request Gate
 
-The `deterministic-performance` job is **defined in hosted workflow but not run
-in this local session**. When run on `windows-2025`, it enforces only
-deterministic work and the relative 16 KiB/512 B throughput ratio. It does not
-enforce absolute elapsed time, CPU, or memory budgets on shared hosted runners.
-After one discarded warmup pair, it measures five 512 B/16 KiB pairs, alternates
-which chunk size runs first, and gates the median of the five per-pair ratios.
-The workflow emits the individual ratio samples and median as JSON.
+The archived `deterministic-performance` job defines a `windows-2025` check
+for deterministic work and the relative 16 KiB/512 B throughput ratio. It
+discards one warmup pair, measures five 512 B/16 KiB pairs, alternates which
+chunk size runs first and gates the median of the five per-pair ratios. Its
+JSON includes the individual samples and median.
 
 Each benchmark process exit code is checked before its JSON is parsed. A failed
 gate emits `threshold_violations` entries with `metric`, `observed`, and
@@ -90,13 +81,11 @@ and virtual memory, requested idle-CPU or RSS thresholds fail with
 
 ## Fixed Release Gate
 
-The fixed release gate **requires protected/self-hosted environment** and was
-not run for exact commit `83ade73a9d11e165dc66e82e8f6ca1b910c2946c` in
-this local session. The release workflow is configured to use a protected
-runner labeled
-`self-hosted`, `Windows`, `X64`, and `rssh-performance`. Tag and manually
-dispatched releases cannot package or publish until this job succeeds. The job
-is serialized per machine class.
+The archived Release template gates packaging on `fixed-performance` for
+eligible tag and manual packaging runs. Its runner labels are `self-hosted`,
+`Windows`, `X64` and `rterm-performance`. The job is serialized per machine
+class. The historical record lacks a run for exact commit
+`83ade73a9d11e165dc66e82e8f6ca1b910c2946c`.
 
 The protected `performance` environment must require designated reviewers.
 Manual dispatch is accepted only from the repository default branch. Tag runs
@@ -127,20 +116,20 @@ by the positive finite baseline, avoiding overflow near `Double.MaxValue`;
 workflow boundary checks cover zero, negative values, NaN, both infinities,
 `Double.MaxValue`, and exact 90%/110% boundaries.
 
-The protected `performance` environment supplies:
+The template reads these variables from the protected `performance` environment.
 
-- `RSSH_PERF_BASELINE_MACHINE_CLASS` (exact `RUNNER_NAME`);
-- `RSSH_PERF_BASELINE_OS` (exact `RUNNER_OS`);
-- `RSSH_PERF_BASELINE_ARCH` (exact `RUNNER_ARCH`);
-- `RSSH_PERF_BASELINE_CPU` (processor name, core count, and logical count);
-- `RSSH_PERF_BASELINE_TOOLCHAIN` (exact `rustc --version`);
-- `RSSH_PERF_BASELINE_COMMAND_FINGERPRINT`;
-- `RSSH_PERF_BASELINE_QUERY_BPS`;
-- `RSSH_PERF_BASELINE_PLAIN_BPS`;
-- `RSSH_PERF_BASELINE_CHUNK_P95_US`;
-- `RSSH_PERF_BASELINE_RENDER_P95_US`;
-- `RSSH_PERF_BASELINE_IDLE_CPU_PERCENT`;
-- `RSSH_PERF_BASELINE_RSS_BYTES`.
+- `RTERM_PERF_BASELINE_MACHINE_CLASS` (exact `RUNNER_NAME`)
+- `RTERM_PERF_BASELINE_OS` (exact `RUNNER_OS`)
+- `RTERM_PERF_BASELINE_ARCH` (exact `RUNNER_ARCH`)
+- `RTERM_PERF_BASELINE_CPU` (processor name, core count and logical count)
+- `RTERM_PERF_BASELINE_TOOLCHAIN` (exact `rustc --version`)
+- `RTERM_PERF_BASELINE_COMMAND_FINGERPRINT`
+- `RTERM_PERF_BASELINE_QUERY_BPS`
+- `RTERM_PERF_BASELINE_PLAIN_BPS`
+- `RTERM_PERF_BASELINE_CHUNK_P95_US`
+- `RTERM_PERF_BASELINE_RENDER_P95_US`
+- `RTERM_PERF_BASELINE_IDLE_CPU_PERCENT`
+- `RTERM_PERF_BASELINE_RSS_BYTES`
 
 Upper-bound baseline values use the worse of the query and plain medians.
 Baseline variables must be captured with the exact runner and command above.

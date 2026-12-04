@@ -297,7 +297,7 @@ fn modern_default_tab_bar_colors() {
         palette.tab_bar_active_tab.test_projection(),
         (
             Some(Color::Rgb(0xf8, 0xfa, 0xfc)),
-            Some(Color::Rgb(0x1b, 0x2b, 0x44)),
+            Some(Color::Rgb(0x20, 0x34, 0x2f)),
             Some("Normal"),
             None,
             None,
@@ -532,14 +532,14 @@ fn modern_default_active_tab_paints_breathing_room_without_moving_hits() {
         snapshot_cell(&snapshot, 0, u16::try_from(prompt_column).unwrap())
             .expect("per-tab prompt mark cell should be visible")
             .background,
-        Color::Rgb(0x1b, 0x2b, 0x44),
+        Color::Rgb(0x20, 0x34, 0x2f),
         "the active tab glyph should use the active-tab surface"
     );
     assert_eq!(
         snapshot_cell(&snapshot, 0, u16::try_from(prompt_column - 1).unwrap())
             .expect("per-tab glyph leading bracket should be visible")
             .background,
-        Color::Rgb(0x1b, 0x2b, 0x44)
+        Color::Rgb(0x20, 0x34, 0x2f)
     );
     assert_eq!(
         snapshot_cell(&snapshot, 0, u16::try_from(prompt_column - 1).unwrap())
@@ -552,7 +552,7 @@ fn modern_default_active_tab_paints_breathing_room_without_moving_hits() {
         snapshot_cell(&snapshot, 0, u16::try_from(prompt_column + 2).unwrap())
             .expect("per-tab glyph trailing bracket should be visible")
             .background,
-        Color::Rgb(0x1b, 0x2b, 0x44)
+        Color::Rgb(0x20, 0x34, 0x2f)
     );
     assert_eq!(
         snapshot_cell(&snapshot, 0, u16::try_from(prompt_column + 2).unwrap())
@@ -636,8 +636,8 @@ fn modern_default_active_tab_paints_breathing_room_without_moving_hits() {
         snapshot_cell(&snapshot, 0, margin_column)
             .expect("active tab margin cell should be visible")
             .background,
-        Color::Rgb(0x1b, 0x2b, 0x44),
-        "modern active tab should use the concept's visible blue surface"
+        Color::Rgb(0x20, 0x34, 0x2f),
+        "modern active tab should use the tinted surface"
     );
     assert_eq!(
         snapshot_cell(&snapshot, 0, tab.start_column)
@@ -662,12 +662,12 @@ fn modern_default_active_tab_paints_breathing_room_without_moving_hits() {
     assert_eq!(
         active_title_cell.underline_style,
         rterm_terminal::UnderlineStyle::Single,
-        "modern active tab should carry the cyan focus underline"
+        "modern active tab should carry the focus underline"
     );
     assert_eq!(
         active_title_cell.underline_color,
-        Color::Rgb(0x67, 0xe8, 0xf9),
-        "modern active tab underline should use the cyan accent"
+        Color::Rgb(0x75, 0xe1, 0xc1),
+        "modern active tab underline should use the mint accent"
     );
     assert_eq!(app.tab_for_tab_bar_column(margin_column), None);
     assert_eq!(
@@ -692,7 +692,7 @@ fn modern_default_tab_close_hover_uses_destructive_surface() {
         .expect("resting tab close cell should be visible");
     assert_eq!(resting_cell.ch, '×');
     assert_eq!(resting_cell.foreground, Color::Rgb(0xf8, 0xfa, 0xfc));
-    assert_eq!(resting_cell.background, Color::Rgb(0x1b, 0x2b, 0x44));
+    assert_eq!(resting_cell.background, Color::Rgb(0x20, 0x34, 0x2f));
 
     let x = app
         .frame_content_pixel_left()
@@ -770,7 +770,7 @@ fn modern_tab_bar_click_switches_sessions_and_moves_focus_underline() {
         title_cell.underline_style,
         rterm_terminal::UnderlineStyle::Single
     );
-    assert_eq!(title_cell.underline_color, Color::Rgb(0x67, 0xe8, 0xf9));
+    assert_eq!(title_cell.underline_color, Color::Rgb(0x75, 0xe1, 0xc1));
 }
 
 #[test]
@@ -812,10 +812,15 @@ fn modern_default_header_starts_tabs_after_self_drawn_control_inset() {
         .and_then(|layout| layout.tabs.first())
         .map(|tab| tab.start_column)
         .expect("default tab should be laid out");
+    let left_controls_width = if app.integrated_title_buttons_are_left_aligned() {
+        app.integrated_title_buttons_tab_bar_width()
+    } else {
+        0
+    };
     assert_eq!(
         usize::from(tab_start_column),
         app.macos_native_integrated_title_button_spacer_width()
-            + app.integrated_title_buttons_tab_bar_width()
+            + left_controls_width
             + usize::from(super::MODERN_TAB_BAR_SIDE_INSET_COLUMNS)
     );
     assert_eq!(
@@ -828,6 +833,7 @@ fn modern_default_header_starts_tabs_after_self_drawn_control_inset() {
         .ch,
         ' '
     );
+    #[cfg(target_os = "macos")]
     for (column, color) in [
         (1, Color::Rgb(0xff, 0x5f, 0x57)),
         (4, Color::Rgb(0xfe, 0xbc, 0x2e)),
@@ -1000,6 +1006,7 @@ fn modern_default_geometry_scales_for_high_dpi_displays() {
             app.cell_height(),
             app.window_padding,
             app.window_dpi,
+            super::TAB_BAR_ROWS,
         ),
         TerminalSize::new(80, 24),
         "physical resizing must not double the PTY columns or rows"
@@ -1225,6 +1232,7 @@ fn modern_default_padding_is_outer_physical_margin() {
         super::MODERN_CELL_HEIGHT,
         super::MODERN_DEFAULT_WINDOW_PADDING,
         96,
+        super::TAB_BAR_ROWS,
     );
     assert_eq!(
         terminal_size,
@@ -1265,12 +1273,12 @@ fn modern_default_frame_chrome_border_stays_outside_terminal_content() {
 
     assert_eq!(
         super::DEFAULT_WINDOW_CHROME_BORDER_RGBA,
-        [0x47, 0x55, 0x69, 0xff],
-        "modern chrome should use the concept's quiet slate outline"
+        [0x35, 0x44, 0x49, 0xff],
+        "modern chrome should use a quiet graphite outline"
     );
     assert_eq!(
         super::DEFAULT_TAB_BAR_SEPARATOR_RGBA,
-        [0x2b, 0x3b, 0x53, 0xff],
+        [0x28, 0x33, 0x37, 0xff],
         "modern chrome should keep the tab/content boundary visible"
     );
     assert_eq!(app.render_framebuffer(&mut frame), FrameRenderMode::Full);

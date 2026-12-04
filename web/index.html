@@ -4,103 +4,151 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0d1117" />
-    <title>Terminal</title>
+    <title>R-Term</title>
   </head>
   <body>
     <main class="terminal-shell">
-      <header class="terminal-header">
-        <div id="window-controls" class="window-controls" hidden data-platform="other">
-          <button id="window-close" class="window-control window-control-close" type="button" aria-label="Close window" title="Close window">
-            <span aria-hidden="true">×</span>
-          </button>
-          <button id="window-minimize" class="window-control window-control-minimize" type="button" aria-label="Minimize window" title="Minimize window">
-            <span aria-hidden="true">−</span>
-          </button>
-          <button id="window-maximize" class="window-control window-control-maximize" type="button" aria-label="Maximize window" title="Maximize window">
-            <span aria-hidden="true">□</span>
-          </button>
-        </div>
-        <div class="titlebar-drag-region" data-tauri-drag-region>
-          <nav id="session-tabs" class="session-tabs" role="tablist" aria-label="Terminal sessions"></nav>
-          <button id="new-session" class="new-session" type="button" aria-label="New terminal" title="New terminal">
-            <span aria-hidden="true">+</span>
-          </button>
-          <span class="titlebar-drag-spacer" data-tauri-drag-region aria-hidden="true"></span>
-        </div>
-        <div class="header-tools" aria-label="Workspace tools">
-          <button id="search-toggle" class="header-tool" type="button" aria-label="Search terminal" aria-expanded="false" title="Search">
-            <span aria-hidden="true">⌕</span>
-          </button>
-          <button id="split-toggle" class="header-tool" type="button" aria-label="Split terminal" aria-expanded="false" title="Split terminal">
-            <span aria-hidden="true">◫</span>
-          </button>
-          <button id="settings-toggle" class="header-tool" type="button" aria-label="Terminal settings" aria-expanded="false" title="Settings">
-            <span aria-hidden="true">⚙</span>
-          </button>
-          <div id="search-popover" class="header-popover search-popover" role="dialog" aria-label="Search terminal" hidden>
-            <div class="popover-row">
-              <input id="search-input" class="popover-input" type="search" placeholder="Search output" autocomplete="off" spellcheck="false" />
-              <button id="search-previous" class="popover-icon" type="button" aria-label="Previous match" title="Previous match">↑</button>
-              <button id="search-next" class="popover-icon" type="button" aria-label="Next match" title="Next match">↓</button>
+      <div class="console-workbench">
+        <aside class="session-rail">
+          <header class="window-titlebar" data-tauri-drag-region>
+            <h1 class="window-title" data-tauri-drag-region>R-Term</h1>
+          </header>
+          <div class="session-rail-heading">
+            <h2>Sessions</h2>
+            <button id="new-session" class="new-session" type="button" aria-label="New terminal" title="New terminal">
+              <span aria-hidden="true">+</span>
+            </button>
+          </div>
+          <nav id="session-tabs" class="session-tabs" role="tablist" aria-label="Terminal sessions" aria-orientation="vertical"></nav>
+        </aside>
+
+        <section class="console-main" aria-label="Terminal workspace">
+          <header class="terminal-header" data-tauri-drag-region>
+            <div class="workspace-context" data-tauri-drag-region>
+              <h2 id="active-session-title" data-tauri-drag-region>Local terminal</h2>
+              <span id="active-session-shell" data-tauri-drag-region hidden></span>
             </div>
-            <span id="search-count" class="popover-hint">No matches</span>
+            <div class="header-tools" aria-label="Workspace tools">
+              <button id="search-toggle" class="header-tool" type="button" aria-label="Search terminal" aria-expanded="false" aria-controls="search-popover" title="Search terminal">
+                <span class="tool-icon tool-icon-search" aria-hidden="true"></span>
+              </button>
+              <div class="split-actions" role="group" aria-label="Terminal layout">
+                <button class="header-tool" type="button" data-split-action="right" aria-label="Split right" title="Split right">
+                  <span class="tool-icon tool-icon-split-right" aria-hidden="true"></span>
+                </button>
+                <button class="header-tool" type="button" data-split-action="down" aria-label="Split down" title="Split down">
+                  <span class="tool-icon tool-icon-split-down" aria-hidden="true"></span>
+                </button>
+                <button class="header-tool" type="button" data-split-action="three" aria-label="Three-pane layout" title="Three-pane layout">
+                  <span class="tool-icon tool-icon-split-three" aria-hidden="true"></span>
+                </button>
+              </div>
+              <button id="settings-toggle" class="header-tool" type="button" aria-label="Terminal settings" aria-expanded="false" aria-controls="settings-popover" title="Terminal settings">
+                <span aria-hidden="true">⚙︎</span>
+              </button>
+
+              <div id="settings-popover" class="settings-panel" role="dialog" aria-label="Terminal settings" hidden>
+                <h3>Terminal settings</h3>
+                <label class="settings-field" for="settings-font-size">
+                  <span>Font size</span>
+                  <input id="settings-font-size" type="number" min="10" max="24" step="1" />
+                </label>
+                <label class="settings-field" for="settings-theme">
+                  <span>Theme</span>
+                  <select id="settings-theme" class="r-select">
+                    <option value="midnight">Warm</option>
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                  </select>
+                </label>
+                <label class="settings-field" for="settings-renderer">
+                  <span>Renderer</span>
+                  <select id="settings-renderer">
+                    <option value="auto">Auto</option>
+                    <option value="gpu">GPU</option>
+                    <option value="cpu">CPU</option>
+                  </select>
+                </label>
+                <label class="settings-field" for="settings-scrollback">
+                  <span>Scrollback</span>
+                  <select id="settings-scrollback">
+                    <option value="1000">1,000 lines</option>
+                    <option value="5000">5,000 lines</option>
+                    <option value="10000">10,000 lines</option>
+                    <option value="20000">20,000 lines</option>
+                  </select>
+                </label>
+
+                <div id="desktop-controls" class="desktop-controls" hidden>
+                  <h3>Windows</h3>
+                  <div class="window-actions">
+                    <button id="new-window" class="r-button r-button--subtle" type="button">New window</button>
+                    <button id="window-fullscreen" class="popover-action" type="button">Enter full screen</button>
+                  </div>
+                  <div id="window-list" class="window-list" aria-label="Open windows" role="group"></div>
+                </div>
+              </div>
+            </div>
+            <div id="window-controls" class="window-controls" hidden>
+              <button id="window-minimize" class="window-control" type="button" aria-label="Minimize window" title="Minimize window">
+                <span aria-hidden="true">−</span>
+              </button>
+              <button id="window-maximize" class="window-control" type="button" aria-label="Maximize window" title="Maximize window">
+                <span aria-hidden="true">□</span>
+              </button>
+              <button id="window-close" class="window-control window-control-close" type="button" aria-label="Close window" title="Close window">
+                <span aria-hidden="true">×</span>
+              </button>
+            </div>
+          </header>
+
+          <div id="search-popover" class="search-panel" role="search" aria-label="Search terminal" hidden>
+            <input id="search-input" class="popover-input" type="search" aria-label="Search output" placeholder="Search output" autocomplete="off" spellcheck="false" />
+            <span id="search-count" class="popover-hint" aria-live="polite">No matches</span>
+            <button id="search-previous" class="popover-icon" type="button" aria-label="Previous match" title="Previous match">↑</button>
+            <button id="search-next" class="popover-icon" type="button" aria-label="Next match" title="Next match">↓</button>
           </div>
-          <div id="split-popover" class="header-popover split-popover" role="menu" aria-label="Split terminal" hidden>
-            <button class="popover-action" type="button" data-split-action="right">Split right</button>
-            <button class="popover-action" type="button" data-split-action="down">Split down</button>
-            <button class="popover-action" type="button" data-split-action="three">Three-pane layout</button>
-          </div>
-          <div id="settings-popover" class="header-popover settings-popover" role="dialog" aria-label="Terminal settings" hidden>
-            <div class="settings-heading">Terminal settings</div>
-            <label class="settings-field" for="settings-font-size">
-              <span>Font size</span>
-              <input id="settings-font-size" type="number" min="10" max="24" step="1" />
-            </label>
-            <label class="settings-field" for="settings-theme">
-              <span>Theme</span>
-              <select id="settings-theme">
-                <option value="midnight">Midnight</option>
-                <option value="dark">Dark</option>
-                <option value="light">Light</option>
-              </select>
-            </label>
-            <label class="settings-field" for="settings-renderer">
-              <span>Renderer</span>
-              <select id="settings-renderer">
-                <option value="auto">Auto</option>
-                <option value="gpu">GPU</option>
-                <option value="cpu">CPU</option>
-              </select>
-            </label>
-            <label class="settings-field" for="settings-scrollback">
-              <span>Scrollback</span>
-              <select id="settings-scrollback">
-                <option value="1000">1,000 lines</option>
-                <option value="5000">5,000 lines</option>
-                <option value="10000">10,000 lines</option>
-                <option value="20000">20,000 lines</option>
-              </select>
-            </label>
-          </div>
-        </div>
-      </header>
-      <section id="terminal" class="terminal-workspace" aria-label="Terminal sessions"></section>
-      <footer class="terminal-statusbar">
-        <div class="statusbar-left">
-          <span id="connection-status" class="status" data-state="connecting">Connecting</span>
-          <span class="statusbar-divider" aria-hidden="true"></span>
-          <span id="session-context" class="session-context">Local terminal</span>
-          <span id="workspace-notice" class="workspace-notice" aria-live="polite"></span>
-        </div>
-        <div class="statusbar-right">
-          <span id="terminal-size" class="terminal-meta">— × —</span>
-          <span class="statusbar-divider" aria-hidden="true"></span>
-          <span class="terminal-meta">UTF-8</span>
-          <span class="statusbar-divider" aria-hidden="true"></span>
-          <span id="renderer-mode" class="terminal-meta">CPU</span>
-          <button id="restart" class="restart" type="button" hidden>Restart</button>
-        </div>
-      </footer>
+
+          <section id="terminal" class="terminal-workspace" aria-label="Terminal sessions"></section>
+
+          <form id="command-form" class="command-composer" aria-label="Shell command">
+            <span class="command-mark" aria-hidden="true">›_</span>
+            <div class="command-field">
+              <pre id="command-highlight" class="command-highlight" aria-hidden="true"></pre>
+              <input
+                id="command-input"
+                type="text"
+                role="combobox"
+                aria-label="Command for active terminal"
+                aria-controls="command-suggestions"
+                aria-expanded="false"
+                aria-autocomplete="list"
+                placeholder="Type a command…"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+              />
+            </div>
+            <button id="command-run" class="command-run" type="submit">Run <span aria-hidden="true">↵</span></button>
+            <ul id="command-suggestions" class="command-suggestions" role="listbox" aria-label="Command suggestions" hidden></ul>
+          </form>
+
+          <footer class="terminal-statusbar">
+            <div class="statusbar-left">
+              <span id="connection-status" class="status" data-state="connecting">Connecting</span>
+              <span id="workspace-notice" class="workspace-notice" aria-live="polite"></span>
+            </div>
+            <div class="statusbar-right">
+              <span id="terminal-size" class="terminal-meta">— × —</span>
+              <span class="statusbar-divider" aria-hidden="true"></span>
+              <span class="terminal-meta">UTF-8</span>
+              <span class="statusbar-divider" aria-hidden="true"></span>
+              <span id="renderer-mode" class="terminal-meta">CPU</span>
+              <button id="restart" class="restart" type="button" hidden>Restart</button>
+            </div>
+          </footer>
+        </section>
+      </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

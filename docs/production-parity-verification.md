@@ -4,15 +4,20 @@ Date: 2026-08-02 (Asia/Shanghai)
 Code baseline: `f02acff606d51fe779b94507c97c6776c22af9e5`
 Documentation task: Task 26 of the [production-parity implementation plan](plans/2026-07-28-production-parity-implementation.md)
 
+This is the historical Task 26 evidence ledger. The current packaging guide
+lists the local assembly and smoke entry points. The active independence
+workflow runs three-OS Rust validation and a separate Web job. See the
+[native packaging guide](release-console.md) and [active workflow](../.github/workflows/windows.yml).
+
 ## Status vocabulary
 
 This report uses four evidence states literally:
 
 - **verified locally on Windows x64**: the command ran in this local session on
   Windows x64 and its result was inspected.
-- **defined in hosted workflow but not run in this local session**: the workflow
-  or contract exists in the repository, but this session produced no hosted run
-  for the exact commit.
+- **recorded in an archived workflow template**: the historical contract is
+  retained in the repository, and this session produced no hosted run for the
+  exact commit.
 - **requires protected/self-hosted environment**: repository code alone cannot
   produce the certification evidence; protected credentials, reviewers, rules,
   hardware, or a fixed runner are required.
@@ -43,12 +48,12 @@ tip until it is pushed and a workflow runs.
 | Scope | Evidence state | Evidence and remaining boundary |
 | --- | --- | --- |
 | Windows x64 application, ConPTY, native window, loopback SSH, and unsigned package | **verified locally on Windows x64** | Debug and release native-window tests passed on code baseline `83ade73a`. A package assembled while that code baseline was checked out passed fresh-extracted smoke, but its manifest records `source_commit=local`; the package is not exact-clean-checkout or exact-commit provenance. Loopback services are not an external production SSH server. |
-| Windows ARM64 | **defined in hosted workflow but not run in this local session** | Six-target release matrix and package contract exist; no Windows ARM64 runtime result is linked. |
-| Linux x64 and ARM64 | **defined in hosted workflow but not run in this local session** | Commit `74f78bab` guards pull-request and nightly native installs; `f02acff6` applies the same canonical guard to unsigned build/package smoke and protected signed-package smoke. YAML, shell, Rust contract, and cleanup semantics were verified locally; no exact-commit hosted Linux result is linked. |
-| macOS x64 and ARM64 | **defined in hosted workflow but not run in this local session** | Native/package/notary contracts exist; no exact-commit macOS runtime result is linked. |
-| Deterministic hosted performance job | **defined in hosted workflow but not run in this local session** | The workflow contains work-counter and chunk-ratio gates; this report does not substitute a hosted run. |
+| Windows ARM64 | **recorded in an archived workflow template** | The release matrix includes Windows ARM64. The dated evidence has no Windows ARM64 runtime result. [Release template](trial/legacy-workflows/release.yml) |
+| Linux x64 and ARM64 | **recorded in an archived workflow template** | Commit `74f78bab` guards the historical PR and nightly install paths. Commit `f02acff6` adds the same guard to unsigned and signed package smoke. Local YAML, shell, Rust contract and cleanup checks passed. This report has no exact-commit hosted Linux result. [CI](trial/legacy-workflows/ci.yml) · [nightly](trial/legacy-workflows/nightly.yml) · [Release](trial/legacy-workflows/release.yml) |
+| macOS x64 and ARM64 | **recorded in an archived workflow template** | The template covers packaging and notarization. The dated evidence has no exact-commit macOS package result. [Release template](trial/legacy-workflows/release.yml) |
+| Deterministic hosted performance job | **recorded in an archived workflow template** | The template defines work-counter and chunk-ratio gates. A hosted run is still required for the candidate. [CI template](trial/legacy-workflows/ci.yml) |
 | Absolute fixed-machine performance | **requires protected/self-hosted environment** | No protected baseline fingerprint or successful exact-commit run is linked. Local numbers below are observations, not certification. |
-| Authenticode, macOS signing/notary/staple, SBOM, provenance, and publication | **requires protected/self-hosted environment** | The protected release DAG is defined; no signed/notarized/attested artifact was produced in this session. |
+| Authenticode, Linux cosign, macOS signing/notary/staple, SBOM, provenance and publication | **requires protected/self-hosted environment** | The protected job definitions are archived. This session produced unsigned local evidence. [Release template](trial/legacy-workflows/release.yml) |
 | Real IME, GPU-vendor, RDP, DPI/Retina, and hardware matrix | **not yet evidenced** | No repository workflow and result set provides this certification. |
 | General or 100% WezTerm parity | **not yet evidenced** | The target remains a bounded compatibility subset. Arbitrary Lua, mux/domain runtime, and broader protocol/configuration behavior remain outside this claim. |
 
@@ -65,8 +70,8 @@ observed in this session.
 | Debug GUI stack-overflow reproduction and fix | RED `2ed62144c39827939024a58f29205e3ab8be6c16`, GREEN `7f8f1398cda9902a85f83538b5c3345dc3e1d598` | Full workspace and native ten-frame tests complete without `overflowed its stack` | **verified locally on Windows x64** | Other window systems and drivers need hosted/hardware evidence. |
 | Bounded ANSI query scanning | `4f106ad3dfe0bfd11d6c2334607553eff44a3762`, `4eb87f96cf3601ea662c906c378fc3278e4a8553` | Query benchmark inspected `1,499,241` bytes for a 1 MiB input; no threshold violations | **verified locally on Windows x64** | Absolute latency is not certified. |
 | Scrollback/grid work proportionality | `59447293dc51da22d266f76083f3761d9bb6d295`, `acef9d82eda3c6bd66d268da9ef8501dbc53649d` | Both local 1 MiB workloads report `scrolled_survivor_cell_clones=0` and `history_row_relocations=0` | **verified locally on Windows x64** | Work counters do not prove GPU-present latency. |
-| Hosted deterministic performance gate | `48b34f3186c153ca7ddf4eceb26e9d4964fc1b0b` | `.github/workflows/ci.yml` work-counter and chunk-ratio contract | **defined in hosted workflow but not run in this local session** | No exact-commit hosted result is linked. |
-| Protected absolute performance gate | `62a0984c1904eb5373b972aa9d5ad56b44635882` | `.github/workflows/release.yml` fixed-runner baseline contract | **requires protected/self-hosted environment** | No protected runner fingerprint, baseline, or exact-commit result is linked. |
+| Hosted deterministic performance gate | `48b34f3186c153ca7ddf4eceb26e9d4964fc1b0b` | Work-counter and chunk-ratio contract in the [archived CI template](trial/legacy-workflows/ci.yml) | **recorded in an archived workflow template** | Exact-commit hosted evidence remains open. |
+| Protected absolute performance gate | `62a0984c1904eb5373b972aa9d5ad56b44635882` | Fixed-runner baseline contract in the [archived Release template](trial/legacy-workflows/release.yml) | **requires protected/self-hosted environment** | Runner fingerprint, protected baseline and exact-commit run remain open. |
 | Grapheme, font fixtures, shaping, and fallback foundation | `c3698e939d4be82b92e1ed74c771bfd4a5a409db`, `707dbb35bd6ae371a6eeaa75a23d230c3711784d`, `14708b7e0c67d4cc51700dea51609d86a54846c7`, `3a76a42d4a2aa5f3316b9f39778531a003bb856b`, `c7f64565dd25964a5213c79267b4d5cd4828a531` | Workspace tests and native multilingual text specimen assertions | **verified locally on Windows x64** | Real IME and broader font/configuration parity are **not yet evidenced**. |
 | Shaping caches and renderer data flow | `05901951755f69d033f6e74871a92f9542f54abb`, `323ad0168f6919756d082ca3a6eff538aa992e8c` | Workspace tests and benchmark render proxy | **verified locally on Windows x64** | Cache behavior across long-lived multi-window workloads needs profiling. |
 | Direct GPU terminal renderer and glyph atlas | `025c467ca0d811be12ce3f6bc8edb42061a967d7`, `0de48ea462be2dfd75296f122807bc4ea23c41e6`, `12c71872da09d8af002207e8bc50718a67189790`, `29afb927f7770242910a5fde6979ff7394e20f77` | Debug and release ten-frame native-window tests assert direct GPU text, zero compatibility uploads, and clean device state | **verified locally on Windows x64** | GPU vendor, software adapter, RDP, recovery, and input-to-present budgets are **not yet evidenced**. |
@@ -74,10 +79,10 @@ observed in this session.
 | Task 20: SSH forwarding lifecycle | `2d70078532d557947daf862027b8db6fce291309` | Focused lifecycle tests exercise startup, cancellation, child drain, disconnect, and total deadlines | **verified locally on Windows x64** | Network failure modes on independent servers need external E2E. |
 | Task 21: hermetic SSH fixtures | `afa3df11d142856b93b1af86bc01c64dc54634ef` | Native loopback fixture used by Task 22 and package smoke | **verified locally on Windows x64** | Hermetic fixture is not an independent OpenSSH server. |
 | Task 22: native SSH, system OpenSSH, SFTP, and SCP | `93cc2ec267057684d88b0bd99bc1357900b04b4e` | Native loopback `8/8`; system OpenSSH `6/6`; transfer `3/3` | **verified locally on Windows x64** | The Linux-only isolated real-`sshd` test was not run locally. Commit `74f78babf962b161e732bdf651bae869d3d95a40` supplies its hosted dependency and service guard, but no hosted result is linked. |
-| Linux hosted OpenSSH dependency and service guard | `74f78babf962b161e732bdf651bae869d3d95a40` | Both native jobs install client/server packages without starting the system service; static job-boundary, ordering, YAML, shell, cleanup-semantics, fmt, Clippy, and focused-test gates passed | **defined in hosted workflow but not run in this local session** | The required isolated real-`sshd` test still needs an exact-commit hosted Linux x64/ARM64 run. |
-| Linux release OpenSSH service guard | `f02acff606d51fe779b94507c97c6776c22af9e5` | Unsigned build-package and protected signed-package-smoke jobs use the same CI guard; job-scoped and decoy-negative contracts, YAML/Bash, fmt, Clippy, and focused tests passed | **defined in hosted workflow but not run in this local session** | Unsigned and protected Linux package jobs still need exact-commit hosted execution. |
+| Linux hosted OpenSSH dependency and service guard | `74f78babf962b161e732bdf651bae869d3d95a40` | The archived native jobs install client/server packages without starting the system service. Static job-boundary, ordering, YAML, shell, cleanup, fmt, Clippy and focused tests passed. [CI](trial/legacy-workflows/ci.yml) · [nightly](trial/legacy-workflows/nightly.yml) | **recorded in an archived workflow template** | The required isolated real-`sshd` test still needs an exact-commit hosted Linux x64/ARM64 run. |
+| Linux release OpenSSH service guard | `f02acff606d51fe779b94507c97c6776c22af9e5` | The archived unsigned and signed package smoke jobs use the same guard. Job-scoped and decoy-negative contracts, YAML/Bash, fmt, Clippy and focused tests passed. [Release template](trial/legacy-workflows/release.yml) | **recorded in an archived workflow template** | Unsigned and protected Linux package jobs still need exact-commit hosted execution. |
 | Task 23: required platform PTY coverage | `3bb2dd3dd2f2b8595da996a290ced5ea2022e950` | Default one-group run completed 100 no-retry attempts in 19.56 s; p99/stage budgets and 3 s CIM survivor assertion passed | **verified locally on Windows x64** | Successful output does not expose the internal p99 value, so no number is invented here; Unix PTY needs hosted evidence. |
-| Task 24: native terminal E2E matrix | `7efb6886289201087e78bb7f6a2945fea98a2c56` | Windows x64 debug passed in 18.54 s and release in 111.52 s, including native SSH, system OpenSSH, and ten-frame GPU/PTY linkage assertions | **verified locally on Windows x64** | Other five release targets are **defined in hosted workflow but not run in this local session**. PR native E2E covers three representative targets, not all six release artifacts. |
+| Task 24: native terminal E2E matrix | `7efb6886289201087e78bb7f6a2945fea98a2c56` | Windows x64 debug passed in 18.54 s and release in 111.52 s, including native SSH, system OpenSSH and ten-frame GPU/PTY linkage assertions | **verified locally on Windows x64** | The active PR workflow exercises three operating systems. Six-target artifact acceptance remains a separate gate. [Active workflow](../.github/workflows/windows.yml) · [Release template](trial/legacy-workflows/release.yml) |
 | Task 25: six native artifact contracts | `5744013ea3d6e329dc4b480819c11167e1e8a162` | Fresh Windows x64 unsigned ZIP extraction and package smoke while code HEAD was `83ade73a`; archive and binary hashes recorded below | **verified locally on Windows x64** | The manifest records `source_commit=local`, so this is not exact-clean-checkout or exact-commit provenance. Five targets and the protected publish chain have no runtime result in this session. |
 
 ## Local command results
@@ -146,13 +151,13 @@ package or product scripts and did not mask a smoke-phase failure.
 
 ## Open evidence gaps
 
-1. Push the exact commit and collect linked hosted runs for every intended OS,
-   architecture, display backend, PTY backend, and the Linux independent
-   OpenSSH server test.
-2. Run the protected fixed-performance job with installed baseline variables
-   and record the runner fingerprint. Local benchmark data cannot replace it.
-3. Run protected Authenticode and macOS signing/notary/staple jobs, then verify
-   the SBOM, provenance/attestation, final package smoke, and publish DAG.
+1. Review and activate the applicable acceptance jobs, then collect exact-candidate
+   evidence for every intended OS, architecture, display and PTY backend, and
+   the independent Linux OpenSSH server test.
+2. Establish the protected baseline, record the runner fingerprint and execute
+   the fixed-performance job on that runner.
+3. Verify Windows Authenticode, Linux cosign, macOS signing/notary/staple, SBOM,
+   provenance, smoke of the final packages and the protected publication path.
 4. Add and execute real IME, GPU-vendor, RDP, DPI/Retina, and hardware recovery
    certification. The current workflows do not provide this evidence.
 5. Keep WezTerm compatibility claims bounded to behaviors listed in the

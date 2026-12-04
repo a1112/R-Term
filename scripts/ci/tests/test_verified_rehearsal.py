@@ -141,7 +141,8 @@ class VerifiedRehearsalTests(unittest.TestCase):
                          "packaging/rterm-console.cmd", "packaging/rterm-console.sh", "packaging/Info.plist"):
             self.write(relative, (fixtures.ROOT / relative).read_text(encoding="utf-8"))
         for relative in ("README.md", "LICENSE", "NOTICE", "examples/rterm-profiles.toml",
-                         "tests/fixtures/fonts/MANIFEST.tsv", "tests/fixtures/fonts/LICENSES/test.txt"):
+                         "tests/fixtures/fonts/MANIFEST.tsv", "tests/fixtures/fonts/LICENSES/test.txt",
+                         "crates/rterm-pty/vendor/zsh-syntax-highlighting/COPYING.md"):
             self.write(relative, "fixture packaging resource\n")
         self.write("scripts/ci/rterm-release-contract.json", json.dumps(self.contract))
         self.candidate = self.commit("native package contract")
