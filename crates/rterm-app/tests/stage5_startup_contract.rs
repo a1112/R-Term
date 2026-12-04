@@ -24,7 +24,7 @@ fn cpu_renderer_separates_basic_gif_and_legacy_image_decoders() {
     let manifest = read_repository_file("crates/rterm-render-cpu/Cargo.toml");
 
     assert!(manifest.contains("default = [\"image-basic\", \"image-gif\", \"image-legacy\"]"));
-    assert!(manifest.contains("image-basic = [\"image/png\", \"image/jpeg\"]"));
+    assert!(manifest.contains("image-basic = [\"image/png\", \"image/jpeg\", \"image/bmp\"]"));
     assert!(manifest.contains("image-gif = [\"image/gif\"]"));
     assert!(manifest.contains(
         "image-legacy = [\"image/dds\", \"image/ff\", \"image/ico\", \"image/pnm\", \"image/tga\", \"image/tiff\"]"
