@@ -95,6 +95,7 @@ npm --prefix tauri run build
 The Web page and Tauri bundle use the R-Term identity and isolated browser
 storage/cookies. Before a Rust workspace-wide check, run
 `npm --prefix web run build`; Tauri embeds `web/dist`.
+Local programs can also use the [authenticated Terminal WebSocket v1](docs/terminal-websocket-v1.md).
 Use the local assembly and smoke-test scripts to create and check unsigned
 native archives. See the [native packaging guide](docs/release-console.md).
 

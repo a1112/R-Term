@@ -72,6 +72,7 @@ struct AuthState {
 #[derive(Debug)]
 struct AuthTokens {
     bootstrap: Option<BootstrapTicket>,
+    handoff: Option<BootstrapTicket>,
     session_token: Option<String>,
 }
 
@@ -86,6 +87,7 @@ impl AuthState {
         Self {
             tokens: Mutex::new(AuthTokens {
                 bootstrap: Some(BootstrapTicket { token, expires_at }),
+                handoff: None,
                 session_token: None,
             }),
         }
@@ -93,14 +95,19 @@ impl AuthState {
 
     fn redeem(&self, candidate: &str, now: Instant) -> Option<String> {
         let mut tokens = self.lock_tokens();
-        let ticket = tokens.bootstrap.as_ref()?;
+        let pending = if tokens.bootstrap.is_some() {
+            &mut tokens.bootstrap
+        } else {
+            &mut tokens.handoff
+        };
+        let ticket = pending.as_ref()?;
         if now >= ticket.expires_at
             || !constant_time_equal(candidate.as_bytes(), ticket.token.as_bytes())
         {
             return None;
         }
 
-        tokens.bootstrap = None;
+        *pending = None;
         let session_token = generate_token(SESSION_TOKEN_BYTES);
         tokens.session_token = Some(session_token.clone());
         Some(session_token)
@@ -116,6 +123,7 @@ impl AuthState {
     fn revoke(&self) {
         let mut tokens = self.lock_tokens();
         tokens.bootstrap = None;
+        tokens.handoff = None;
         tokens.session_token = None;
     }
 
@@ -166,7 +174,23 @@ impl WebServer {
 
     #[must_use]
     pub fn bootstrap_url(&self) -> String {
-        format!("http://{}/?token={}", self.state.host, self.bootstrap_token)
+        self.url_for_ticket(&self.bootstrap_token)
+    }
+
+    /// Prepares a second one-time URL for the local launcher before serving.
+    /// It can be redeemed after the first URL and rotates the session cookie.
+    #[must_use]
+    pub fn handoff_bootstrap_url(&mut self) -> String {
+        let mut tokens = self.state.auth.lock_tokens();
+        let ticket = tokens.handoff.get_or_insert_with(|| BootstrapTicket {
+            token: generate_token(BOOTSTRAP_TOKEN_BYTES).into(),
+            expires_at: Instant::now() + BOOTSTRAP_TTL,
+        });
+        self.url_for_ticket(&ticket.token)
+    }
+
+    fn url_for_ticket(&self, token: &str) -> String {
+        format!("http://{}/?token={token}", self.state.host)
     }
 
     #[cfg(test)]
@@ -984,6 +1008,42 @@ mod tests {
                 .is_none()
         );
         assert!(!auth.matches_session("bootstrap-ticket"));
+    }
+
+    #[test]
+    fn handoff_redeems_after_primary_and_rotates_the_single_session_cookie() {
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(60);
+        let auth = AuthState::new("primary".into(), expires_at);
+        auth.lock_tokens().handoff = Some(super::BootstrapTicket {
+            token: "handoff".into(),
+            expires_at,
+        });
+
+        assert!(auth.redeem("handoff", now).is_none());
+        let first_cookie = auth.redeem("primary", now).unwrap();
+        assert!(auth.matches_session(&first_cookie));
+        let handoff_cookie = auth.redeem("handoff", now).unwrap();
+        assert_ne!(first_cookie, handoff_cookie);
+        assert!(!auth.matches_session(&first_cookie));
+        assert!(auth.matches_session(&handoff_cookie));
+        assert!(auth.redeem("primary", now).is_none());
+        assert!(auth.redeem("handoff", now).is_none());
+    }
+
+    #[test]
+    fn expired_handoff_cannot_replace_the_session_cookie() {
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(60);
+        let auth = AuthState::new("primary".into(), expires_at);
+        auth.lock_tokens().handoff = Some(super::BootstrapTicket {
+            token: "handoff".into(),
+            expires_at,
+        });
+
+        let first_cookie = auth.redeem("primary", now).unwrap();
+        assert!(auth.redeem("handoff", expires_at).is_none());
+        assert!(auth.matches_session(&first_cookie));
     }
 
     #[test]

@@ -17,8 +17,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_sessions: options.max_sessions,
         allowed_origin: options.allowed_origin,
     };
-    let server = WebServer::bind(config).await?;
+    let mut server = WebServer::bind(config).await?;
     println!("R-Term Web terminal: {}", server.bootstrap_url());
+    if options.handoff_ticket {
+        println!("R-Term Web handoff: {}", server.handoff_bootstrap_url());
+    }
     println!("Press Ctrl+C to stop.");
     server.run_until_shutdown().await?;
     Ok(())
@@ -30,6 +33,7 @@ struct Options {
     web_root: PathBuf,
     max_sessions: usize,
     allowed_origin: Option<String>,
+    handoff_ticket: bool,
 }
 
 impl Options {
@@ -42,6 +46,7 @@ impl Options {
             web_root: PathBuf::from(DEFAULT_WEB_ROOT),
             max_sessions: rterm_web::server::DEFAULT_MAX_SESSIONS,
             allowed_origin: None,
+            handoff_ticket: false,
         };
         let mut arguments = arguments.into_iter();
         while let Some(argument) = arguments.next() {
@@ -77,10 +82,11 @@ impl Options {
                         .ok_or_else(|| "--allowed-origin requires an origin".to_owned())?;
                     options.allowed_origin = Some(value);
                 }
+                "--handoff-ticket" => options.handoff_ticket = true,
                 "--help" | "-h" => {
                     println!(
                         "Usage: rterm-web [--listen HOST:PORT] [--web-root DIR] [--max-sessions N] \
-                         [--allowed-origin ORIGIN]"
+                         [--allowed-origin ORIGIN] [--handoff-ticket]"
                     );
                     std::process::exit(0);
                 }
@@ -107,6 +113,7 @@ mod tests {
             rterm_web::server::DEFAULT_MAX_SESSIONS
         );
         assert_eq!(options.allowed_origin, None);
+        assert!(!options.handoff_ticket);
     }
 
     #[test]
@@ -120,6 +127,7 @@ mod tests {
             "3".to_owned(),
             "--allowed-origin".to_owned(),
             "http://localhost:5173".to_owned(),
+            "--handoff-ticket".to_owned(),
         ])
         .unwrap();
         assert_eq!(
@@ -132,6 +140,7 @@ mod tests {
             options.allowed_origin.as_deref(),
             Some("http://localhost:5173")
         );
+        assert!(options.handoff_ticket);
     }
 
     #[test]
