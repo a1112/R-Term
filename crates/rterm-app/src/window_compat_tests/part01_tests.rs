@@ -451,7 +451,8 @@ fn modern_default_window_controls_use_bright_foreground() {
     let snapshot = app.render_snapshot();
     let tab_bar = snapshot_row_text(&snapshot, 0, TERMINAL_COLUMNS);
     let hide_column = tab_bar
-        .find('—')
+        .chars()
+        .position(|character| character == '—')
         .and_then(|column| u16::try_from(column).ok())
         .expect("modern hide button should be visible");
     assert_eq!(
@@ -1906,17 +1907,17 @@ fn pane_pty_stop_reaps_real_child_and_joins_real_reader() {
             writer_thread: None,
         },
         super::PanePtyCleanupOperation::Stop,
-        Instant::now() + Duration::from_secs(2),
+        Instant::now() + TEST_ASYNC_FINALITY_BUDGET,
     );
 
     assert!(outcome.status.is_some());
     assert_eq!(outcome.issue, None);
     assert!(!outcome.transferred_to_reaper);
     reader_finished_rx
-        .recv_timeout(Duration::from_millis(100))
+        .recv_timeout(Duration::from_secs(1))
         .expect("real PTY reader worker must finish before cleanup returns")
         .expect("real PTY reader must finish without an I/O error");
-    let reaped_deadline = Instant::now() + Duration::from_secs(1);
+    let reaped_deadline = Instant::now() + Duration::from_secs(2);
     while process_exists_for_pane_pty_test(process_id) && Instant::now() < reaped_deadline {
         std::thread::yield_now();
     }

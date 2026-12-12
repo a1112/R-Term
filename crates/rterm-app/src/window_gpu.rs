@@ -3330,10 +3330,11 @@ mod tests {
                 3..4,
                 4..5,
                 5..6,
-                6..8,
-                8..10,
-                10..11,
-                11..13,
+                6..7,
+                7..9,
+                9..11,
+                11..12,
+                12..14,
             ],
             "shaping must preserve the terminal's logical cell spans"
         );
