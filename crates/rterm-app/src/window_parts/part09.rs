@@ -5773,7 +5773,7 @@ impl NativeWindowApp {
                 write_tab_bar_format_items(
                     &mut cells,
                     &mut column,
-                    &self.integrated_title_button_tab_bar_items(*button, hovered),
+                    &self.integrated_title_button_render_items(*button, hovered),
                     self.integrated_title_button_segment_style(background, hovered),
                 );
             }
@@ -5853,7 +5853,7 @@ impl NativeWindowApp {
                 write_tab_bar_format_items(
                     &mut cells,
                     &mut button_column,
-                    &self.integrated_title_button_tab_bar_items(*button, hovered),
+                    &self.integrated_title_button_render_items(*button, hovered),
                     style,
                 );
             }
@@ -6688,7 +6688,7 @@ impl NativeWindowApp {
             NativeIntegratedTitleButton::Maximize,
             NativeIntegratedTitleButton::Close,
         ];
-        if self.macos_self_drawn_window_controls()
+        if self.modern_tab_bar_uses_compact_labels()
             && self.config_overrides.integrated_title_buttons.is_none()
             && self.integrated_title_buttons.as_slice() == default_order
         {
@@ -6725,6 +6725,7 @@ impl NativeWindowApp {
     fn integrated_title_buttons_are_left_aligned(&self) -> bool {
         self.integrated_title_buttons_are_visible()
             && (self.macos_self_drawn_window_controls()
+                || self.modern_tab_bar_uses_compact_labels()
                 || self.integrated_title_button_alignment
                     == NativeIntegratedTitleButtonAlignment::Left)
     }
@@ -6732,6 +6733,7 @@ impl NativeWindowApp {
     fn integrated_title_buttons_are_right_aligned(&self) -> bool {
         self.integrated_title_buttons_are_visible()
             && !self.macos_self_drawn_window_controls()
+            && !self.modern_tab_bar_uses_compact_labels()
             && self.integrated_title_button_alignment == NativeIntegratedTitleButtonAlignment::Right
     }
 
@@ -6786,15 +6788,26 @@ impl NativeWindowApp {
         if hovered { hover.or(normal) } else { normal }
             .cloned()
             .unwrap_or_else(|| {
-                if self.macos_self_drawn_window_controls() {
+                if self.macos_self_drawn_window_controls()
+                    || (self.modern_tab_bar_uses_compact_labels() && cfg!(target_os = "windows"))
+                {
                     let color = match button {
                         NativeIntegratedTitleButton::Close => Color::Rgb(0xff, 0x5f, 0x57),
                         NativeIntegratedTitleButton::Hide => Color::Rgb(0xfe, 0xbc, 0x2e),
                         NativeIntegratedTitleButton::Maximize => Color::Rgb(0x28, 0xc8, 0x40),
                     };
+                    let label = if cfg!(target_os = "windows") {
+                        match button {
+                            NativeIntegratedTitleButton::Close => "  ×  ",
+                            NativeIntegratedTitleButton::Hide => "  —  ",
+                            NativeIntegratedTitleButton::Maximize => "  □  ",
+                        }
+                    } else {
+                        " ● "
+                    };
                     return vec![
                         NativeFormatItem::Foreground(color),
-                        NativeFormatItem::Text(" ● ".to_owned()),
+                        NativeFormatItem::Text(label.to_owned()),
                         NativeFormatItem::ResetAttributes,
                     ];
                 }
@@ -6809,6 +6822,37 @@ impl NativeWindowApp {
                 };
                 vec![NativeFormatItem::Text(label.to_owned())]
             })
+    }
+
+    fn integrated_title_button_render_items(
+        &self,
+        button: NativeIntegratedTitleButton,
+        hovered: bool,
+    ) -> Vec<NativeFormatItem> {
+        if self.modern_tab_bar_uses_compact_labels() && cfg!(target_os = "windows") {
+            let color = match button {
+                NativeIntegratedTitleButton::Close => Color::Rgb(0xff, 0x5f, 0x57),
+                NativeIntegratedTitleButton::Hide => Color::Rgb(0xfe, 0xbc, 0x2e),
+                NativeIntegratedTitleButton::Maximize => Color::Rgb(0x28, 0xc8, 0x40),
+            };
+            let glyph = match button {
+                NativeIntegratedTitleButton::Close => '×',
+                NativeIntegratedTitleButton::Hide => '—',
+                NativeIntegratedTitleButton::Maximize => '□',
+            };
+            let mut items = vec![
+                NativeFormatItem::Foreground(color),
+                NativeFormatItem::Text(" ●".to_owned()),
+                NativeFormatItem::Foreground(Color::Rgb(0xf8, 0xfa, 0xfc)),
+                NativeFormatItem::Text(glyph.to_string()),
+                NativeFormatItem::ResetAttributes,
+            ];
+            if hovered {
+                items.insert(0, NativeFormatItem::Background(Color::Rgb(0x1e, 0x29, 0x3b)));
+            }
+            return items;
+        }
+        self.integrated_title_button_tab_bar_items(button, hovered)
     }
 
     fn integrated_title_buttons_tab_bar_width(&self) -> usize {
@@ -6881,7 +6925,16 @@ impl NativeWindowApp {
             return None;
         }
 
-        let label_width = u16::try_from(self.integrated_title_buttons_tab_bar_width()).ok()?;
+        let render_width: u16 = if self.modern_tab_bar_uses_compact_labels() {
+            3
+        } else {
+            0
+        };
+        let label_width = if render_width > 0 {
+            render_width.saturating_mul(self.tab_bar_integrated_title_buttons().len() as u16)
+        } else {
+            u16::try_from(self.integrated_title_buttons_tab_bar_width()).ok()?
+        };
         let start = if self.integrated_title_buttons_are_left_aligned() {
             0
         } else {
@@ -6898,7 +6951,11 @@ impl NativeWindowApp {
 
         let mut cursor = start;
         for button in &self.tab_bar_integrated_title_buttons() {
-            let width = u16::try_from(self.integrated_title_button_tab_bar_width(*button)).ok()?;
+            let width = if render_width > 0 {
+                render_width
+            } else {
+                u16::try_from(self.integrated_title_button_tab_bar_width(*button)).ok()?
+            };
             let end = cursor.saturating_add(width);
             if column >= cursor && column < end {
                 return Some(*button);
@@ -6952,7 +7009,9 @@ impl NativeWindowApp {
     fn tab_bar_left_prefix_width(&self) -> Option<u16> {
         let mut width =
             u16::try_from(self.macos_native_integrated_title_button_spacer_width()).ok()?;
-        width = width.checked_add(if self.integrated_title_buttons_are_left_aligned() {
+        width = width.checked_add(if self.integrated_title_buttons_are_left_aligned()
+            || self.modern_tab_bar_uses_compact_labels()
+        {
             u16::try_from(self.integrated_title_buttons_tab_bar_width()).ok()?
         } else {
             0
