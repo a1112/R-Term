@@ -144,6 +144,88 @@ fn window_app_records_iterm_user_var_on_inactive_pane_metadata() {
 }
 
 #[test]
+fn pane_badge_skips_context_for_hidden_and_literal_badges() {
+    let mut app = NativeWindowApp::new(None);
+    let pane = app.app_shell.active_pane_id();
+    let rect = app.pane_render_layout().panes[0];
+    for (format, rows, columns, expected) in [
+        (None, 2, 12, None),
+        (Some("   "), 2, 12, None),
+        (Some("  plain  "), 2, 12, Some("plain")),
+        (Some(r"\(session.id)"), 0, 12, None),
+        (Some(r"\(session.id)"), 2, 0, None),
+    ] {
+        app.sync_pane_badge_format_from_value(pane, format.map(str::to_owned));
+        let text = app.pane_badge_text(
+            app.app_shell.active_pane(),
+            &PaneRenderRect {
+                rows,
+                columns,
+                ..rect
+            },
+            || panic!("unexpected context lookup for {format:?}"),
+        );
+        assert_eq!(text.as_deref(), expected);
+    }
+}
+
+#[test]
+fn pane_badge_only_resolves_history_for_last_command_variables() {
+    let mut app = NativeWindowApp::new(None);
+    let pane = app.app_shell.active_pane_id();
+    for (format, needs_history) in [
+        (r"\(session.id)", false),
+        (r"\(user.missing)", false),
+        (r"\(session.lastCommand)", true),
+        (r"\(tab.currentSession.lastCommand)", true),
+        (r"\(tab.window.currentTab.currentSession.lastCommand)", true),
+    ] {
+        app.sync_pane_badge_format_from_value(pane, Some(format.to_owned()));
+        let layout = app.pane_render_layout();
+        let context = (
+            app.tab_badge_context(app.app_shell.active_tab(), &layout),
+            local_badge_host_context(),
+        );
+        let _ = app.pane_badge_text(app.app_shell.active_pane(), &layout.panes[0], || &context);
+        assert_eq!(
+            context.0.current_session_last_command.get().is_some(),
+            needs_history,
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn split_badges_keep_separate_commands_and_refresh_between_frames() {
+    let mut app = NativeWindowApp::new(None);
+    let left = app.app_shell.active_pane_id();
+    app.handle_pty_output(
+        b"\x1b]133;A\x07> \x1b]133;B\x07alpha\r\n\x1b]133;C\x07ok\x1b]133;D;0\x07",
+    )
+    .unwrap();
+    app.dispatch_app_action(AppAction::SplitPane {
+        pane: left,
+        direction: rterm_core::app_shell::SplitDirection::Right,
+        launch: None,
+    })
+    .unwrap();
+    app.sync_pane_badge_format_from_value(
+        left,
+        Some(r"\(session.lastCommand)/\(tab.currentSession.lastCommand)/\(tab.window.currentTab.currentSession.lastCommand)".to_owned()),
+    );
+    for command in ["beta", "gamma"] {
+        let output = format!(
+            "\r\n\x1b]133;A\x07> \x1b]133;B\x07{command}\r\n\x1b]133;C\x07ok\x1b]133;D;0\x07"
+        );
+        app.handle_pty_output(output.as_bytes()).unwrap();
+        assert!(snapshot_contains_text(
+            &app.render_snapshot(),
+            &format!(" alpha/{command}/{command} ")
+        ));
+    }
+}
+
+#[test]
 fn window_app_records_iterm_badge_format_on_active_pane_metadata() {
     let mut app = NativeWindowApp::new(None);
 

@@ -4120,7 +4120,7 @@ struct TabBadgeContext<'a> {
     current_session_tty_name: Option<String>,
     current_session_job_name: Option<&'a str>,
     current_session_command_line: Option<String>,
-    current_session_last_command: Option<String>,
+    current_session_last_command: std::cell::OnceCell<Option<String>>,
     current_session_terminal_icon_name: Option<String>,
     current_session_terminal_window_name: Option<String>,
     current_session_path: Option<&'a str>,
