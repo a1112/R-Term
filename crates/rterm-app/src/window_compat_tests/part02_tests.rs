@@ -519,6 +519,7 @@
 
     #[test]
     fn cpu_fallback_quarantines_gpu_owners_until_window_close_without_early_abandonment() {
+        let _gpu_test = crate::window_gpu::headless_gpu_test_guard();
         let mut app = NativeWindowApp::new(None);
         for _ in 0..2 {
             app.gpu_owners.active = Some(Box::new(
@@ -541,6 +542,7 @@
 
     #[test]
     fn cpu_fallback_quarantine_uses_native_close_policy_only_at_native_exit() {
+        let _gpu_test = crate::window_gpu::headless_gpu_test_guard();
         for eligible in [false, true] {
             let mut app = NativeWindowApp::new(None);
             app.gpu_owners.active = Some(Box::new(

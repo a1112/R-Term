@@ -287,6 +287,10 @@ fn native_window_initial_grid_survives_detected_display_scale() {
             "initial_cols=120",
             "--config",
             "initial_rows=32",
+            // Keep 120x32 plus the workspace chrome inside a small desktop.
+            // Otherwise work-area fitting can mask the display-scale check.
+            "--config",
+            "font_size=10",
             "window",
             "--metrics-json",
             "--log",

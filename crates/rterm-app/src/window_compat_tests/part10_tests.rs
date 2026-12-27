@@ -1524,6 +1524,7 @@ fn window_manager_can_keep_running_after_last_window_closes() {
 
 #[test]
 fn window_manager_defers_closed_gpu_destruction_until_a_safe_event_loop_point() {
+    let _gpu_test = crate::window_gpu::headless_gpu_test_guard();
     let mut active = NativeWindowApp::new(None);
     active.set_config_overrides(native_config_snapshot! {
         quit_when_all_windows_are_closed: Some(false),
@@ -1547,6 +1548,7 @@ fn window_manager_defers_closed_gpu_destruction_until_a_safe_event_loop_point() 
 
 #[test]
 fn window_manager_abandons_recovered_eligible_window_while_another_window_remains_active() {
+    let _gpu_test = crate::window_gpu::headless_gpu_test_guard();
     let mut recovered = NativeWindowApp::new(None);
     recovered.gpu_owners.active = Some(Box::new(
         crate::window_gpu::WindowGpu::for_manager_close_test(true, true),
@@ -1601,6 +1603,7 @@ fn window_manager_abandons_recovered_eligible_window_while_another_window_remain
 
 #[test]
 fn window_manager_aggregates_closed_and_all_live_gpu_abandonments_on_application_exit() {
+    let _gpu_test = crate::window_gpu::headless_gpu_test_guard();
     let mut manager = NativeWindowManager::new_for_test(NativeWindowApp::new(None));
     manager.startup_app = None;
     for (raw_id, chunks) in [(1_u64, 1_usize), (2_u64, 2_usize), (3_u64, 0_usize)] {
@@ -1633,6 +1636,7 @@ fn window_manager_aggregates_closed_and_all_live_gpu_abandonments_on_application
 
 #[test]
 fn window_manager_application_exit_applies_native_close_policy_to_every_gpu_owner() {
+    let _gpu_test = crate::window_gpu::headless_gpu_test_guard();
     fn native_close_gpu_app() -> Box<NativeWindowApp> {
         let mut app = NativeWindowApp::new(None);
         app.gpu_owners.active = Some(Box::new(

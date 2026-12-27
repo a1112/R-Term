@@ -2302,6 +2302,18 @@ impl WindowGpuOwners {
     }
 }
 
+// Linux headless backends can share process-wide driver state. Keep each
+// test's device creation, rendering and teardown together. Lock per test,
+// since recovery and window management can own several contexts at once.
+#[cfg(test)]
+pub(crate) fn headless_gpu_test_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    cfg!(target_os = "linux").then(|| {
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2696,6 +2708,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "rterm-legacy-0-1"))]
     fn diagnostic_font_summary_is_rederived_from_the_actual_presented_catalog_epoch() {
+        let _gpu_test = headless_gpu_test_guard();
         use rterm_diagnostics::{DiagnosticFontMode, DiagnosticFontSpecimen};
 
         let mode = DiagnosticFontMode::Lazy;
@@ -2789,6 +2802,7 @@ mod tests {
 
     #[test]
     fn production_fonts_render_covered_scripts_in_one_generation_without_tofu() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless adapter");
         let mut repository = PlatformFontRepository::production_index_for_os("test");
@@ -2900,6 +2914,7 @@ mod tests {
 
     #[test]
     fn gpu_text_frame_late_missing_activates_next_source_and_restarts_without_tofu() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless adapter");
         let mut repository = PlatformFontRepository::late_missing_fixture();
@@ -2978,6 +2993,7 @@ mod tests {
 
     #[test]
     fn gpu_text_frame_static_missing_fallback_requests_a_full_followup_until_exhausted() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless adapter");
         let mut repository = PlatformFontRepository::repeated_late_missing_fixture();
@@ -3069,6 +3085,7 @@ mod tests {
 
     #[test]
     fn gpu_text_frame_second_late_missing_stays_tofu_without_a_second_expansion() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless adapter");
         let mut repository = PlatformFontRepository::repeated_late_missing_fixture();
@@ -3131,6 +3148,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "rterm-legacy-0-1"))]
     fn gpu_text_frame_invalid_late_fallback_discards_partial_state_before_error() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless adapter");
         let mut repository = PlatformFontRepository::invalid_late_missing_fixture();
@@ -3178,6 +3196,7 @@ mod tests {
     #[test]
     #[cfg(not(feature = "rterm-legacy-0-1"))]
     fn recovery_retires_real_cpu_font_state_before_building_the_replacement() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless adapter");
         let mut repository = PlatformFontRepository::late_missing_fixture();
@@ -3555,6 +3574,7 @@ mod tests {
 
     #[test]
     fn window_gpu_records_abandonment_only_when_exit_shutdown_actually_forgets_resources() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless context");
         let mut gpu = WindowGpu {
@@ -3613,6 +3633,7 @@ mod tests {
 
     #[test]
     fn current_adapter_shutdown_path_is_idempotent_after_context_is_taken() {
+        let _gpu_test = headless_gpu_test_guard();
         let context = pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
             .expect("headless context");
         let mut recovered_metrics = GpuPresentationMetrics::uninitialized();
@@ -3862,6 +3883,7 @@ mod tests {
 
         #[test]
         fn recovery_does_not_duplicate_lazy_resources() {
+            let _gpu_test = headless_gpu_test_guard();
             let context =
                 pollster::block_on(GpuContext::new_headless(GpuContextOptions::default()))
                     .expect("headless adapter");
