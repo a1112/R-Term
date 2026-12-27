@@ -738,6 +738,7 @@ fn validate_assignment(
         "term" | "default_cwd" | "default_workspace" | "color_scheme" => {
             validate_non_empty_string(&assignment.value)
         }
+        "font_size" => validate_font_size(&assignment.value),
         "initial_cols" | "initial_rows" => {
             validate_integer_range(&assignment.value, 1, u64::from(u16::MAX))
         }
@@ -771,6 +772,23 @@ fn validate_non_empty_string(value: &StaticLuaValue) -> Result<(), String> {
         StaticLuaValue::String(value) if !value.is_empty() => Ok(()),
         StaticLuaValue::String(_) => Err("must not be empty".to_owned()),
         _ => Err("expected a string".to_owned()),
+    }
+}
+
+fn validate_font_size(value: &StaticLuaValue) -> Result<(), String> {
+    const RANGE_ERROR: &str = "font size must fit a positive number of millipoints";
+    let points = match value {
+        StaticLuaValue::Integer(points) => {
+            f64::from(u32::try_from(*points).map_err(|_| RANGE_ERROR)?)
+        }
+        StaticLuaValue::Number(points) => *points,
+        _ => return Err("expected a numeric font size in points".to_owned()),
+    };
+    // The window stores the projected point size as an unsigned millipoint count.
+    if (1.0..=f64::from(u32::MAX)).contains(&(points * 1_000.0).round()) {
+        Ok(())
+    } else {
+        Err(RANGE_ERROR.to_owned())
     }
 }
 
@@ -3102,6 +3120,39 @@ literal]=],
         assert!(matches!(
             validate_test_cli_config_overrides(&[("initial_cols".to_owned(), "-1".to_owned())]),
             Err(NativeConfigLoadError::InvalidFieldValue { .. })
+        ));
+    }
+
+    #[test]
+    fn strict_font_size_projects_fractional_points_and_respects_cli_precedence() {
+        let file = "return { font_size = 12.5 }";
+        let fractional = parse_test_native_config_document(file, &[]).unwrap();
+        let compact = parse_test_native_config_document("return { font_size = 10 }", &[]).unwrap();
+        assert_ne!(fractional, NativeConfigSnapshot::default());
+        assert_ne!(compact, NativeConfigSnapshot::default());
+        assert_ne!(compact, fractional);
+        let cli = validate_test_cli_config_overrides(&[("font_size".to_owned(), "10".to_owned())])
+            .unwrap();
+        assert_eq!(
+            parse_test_native_config_document(file, &cli).unwrap(),
+            compact
+        );
+
+        for invalid in ["0", "-1", "0.0001", "4294968", "'10'", "false", "nil"] {
+            assert!(
+                matches!(
+                    validate_test_cli_config_overrides(&[(
+                        "font_size".to_owned(),
+                        invalid.to_owned()
+                    )]),
+                    Err(NativeConfigLoadError::InvalidFieldValue { .. })
+                ),
+                "{invalid}"
+            );
+        }
+        assert!(matches!(
+            parse_test_native_config_document("return { font_size_typo = 10 }", &[]),
+            Err(NativeConfigLoadError::UnknownField { .. })
         ));
     }
 
