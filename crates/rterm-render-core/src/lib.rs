@@ -1840,7 +1840,13 @@ struct RenderCellInterner {
 }
 
 impl RenderCellInterner {
-    fn render_cell(&mut self, row: u16, column: u16, cell: &Cell, screen_reverse: bool) -> RenderCell {
+    fn render_cell(
+        &mut self,
+        row: u16,
+        column: u16,
+        cell: &Cell,
+        screen_reverse: bool,
+    ) -> RenderCell {
         let style = RenderStyle {
             foreground: cell.foreground,
             background: cell.background,

@@ -517,7 +517,8 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
                 let synchronized = runtime.synchronized_output();
                 let has_boundary = boundary.is_some();
                 let released = !synchronized || has_boundary;
-                let resized_then_released = released && std::mem::take(&mut repaint_after_sync_resize);
+                let resized_then_released =
+                    released && std::mem::take(&mut repaint_after_sync_resize);
                 let metadata_while_held = synchronized && !delta.metadata().is_empty();
                 let presentation = if released || metadata_while_held {
                     let (presentation, metrics) = capture_presentation(
@@ -553,7 +554,8 @@ fn run_worker<W: Write, S: crate::SessionControl, C: Clock>(
                     && (!delta.damage().is_empty() || presentation.full_repaint)
                 {
                     crate::frame_trace::record(
-                        "runtime_ready", &presentation.snapshot,
+                        "runtime_ready",
+                        &presentation.snapshot,
                         batch_metrics.parse_duration + batch_metrics.snapshot_duration,
                     );
                 }
@@ -649,8 +651,12 @@ impl<W: Write> DeltaPublisher<'_, W> {
             self.capture_visible_output,
         )?;
         let wake = || {
-            send_notice(self.notices, self.notice_waker, PaneNotice::Wake(self.token))
-                .map_err(|_| ())
+            send_notice(
+                self.notices,
+                self.notice_waker,
+                PaneNotice::Wake(self.token),
+            )
+            .map_err(|_| ())
         };
         let changed = delta.snapshot_changed() || !damage.is_empty();
         let should_present = always_publish
@@ -658,24 +664,26 @@ impl<W: Write> DeltaPublisher<'_, W> {
             || metadata != PaneMetadataDelta::default()
             || !effects.is_empty();
         let publish_result = match presentation {
-            Some(presentation) if should_present || presentation.full_repaint => self.publication.publish(
-                PresentationFrame {
-                    pane: self.token,
-                    revision,
-                    snapshot: presentation.snapshot,
-                    state: presentation.state,
-                    snapshot_changed: delta.snapshot_changed() || presentation.full_repaint,
-                    full_repaint: presentation.full_repaint,
-                    damage,
-                    metadata,
-                    metrics,
-                },
-                effects,
-                wake,
-            ),
-            _ if !effects.is_empty() => {
-                self.publication.publish_effects(revision, metrics, effects, wake)
+            Some(presentation) if should_present || presentation.full_repaint => {
+                self.publication.publish(
+                    PresentationFrame {
+                        pane: self.token,
+                        revision,
+                        snapshot: presentation.snapshot,
+                        state: presentation.state,
+                        snapshot_changed: delta.snapshot_changed() || presentation.full_repaint,
+                        full_repaint: presentation.full_repaint,
+                        damage,
+                        metadata,
+                        metrics,
+                    },
+                    effects,
+                    wake,
+                )
             }
+            _ if !effects.is_empty() => self
+                .publication
+                .publish_effects(revision, metrics, effects, wake),
             _ => {
                 if metrics.transport_bytes != 0 {
                     self.publication.record_source_batch(metrics, false);
@@ -684,7 +692,9 @@ impl<W: Write> DeltaPublisher<'_, W> {
             }
         };
         transport_result.and(
-            publish_result.map(|()| true).map_err(|()| io::ErrorKind::BrokenPipe.into()),
+            publish_result
+                .map(|()| true)
+                .map_err(|()| io::ErrorKind::BrokenPipe.into()),
         )
     }
 }
@@ -716,7 +726,11 @@ fn capture_presentation<C: Clock>(
     let state = TerminalStateSummary::capture_terminal(&snapshot);
     metrics.snapshot_duration = clock.now().saturating_duration_since(started);
     (
-        CapturedPresentation { snapshot, state, full_repaint },
+        CapturedPresentation {
+            snapshot,
+            state,
+            full_repaint,
+        },
         metrics,
     )
 }

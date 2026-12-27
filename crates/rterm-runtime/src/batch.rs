@@ -425,7 +425,10 @@ impl PanePublication {
     ) -> Result<(), ()> {
         self.record_source_batch(metrics, true);
         self.complete(
-            CompletedPublication { revision, frame: None },
+            CompletedPublication {
+                revision,
+                frame: None,
+            },
             effects,
             wake,
         )
@@ -460,11 +463,19 @@ impl PanePublication {
     pub(crate) fn record_source_batch(&self, metrics: RuntimeBatchMetrics, published: bool) {
         let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
         counters.batches = counters.batches.saturating_add(u64::from(published));
-        counters.source_bytes = counters.source_bytes.saturating_add(metrics.transport_bytes as u64);
-        counters.source_items = counters.source_items.saturating_add(u64::from(metrics.coalesced_reads));
+        counters.source_bytes = counters
+            .source_bytes
+            .saturating_add(metrics.transport_bytes as u64);
+        counters.source_items = counters
+            .source_items
+            .saturating_add(u64::from(metrics.coalesced_reads));
         counters.max_batch_bytes = counters.max_batch_bytes.max(metrics.transport_bytes);
-        counters.max_batch_items = counters.max_batch_items.max(metrics.coalesced_reads as usize);
-        counters.parse_duration = counters.parse_duration.saturating_add(metrics.parse_duration);
+        counters.max_batch_items = counters
+            .max_batch_items
+            .max(metrics.coalesced_reads as usize);
+        counters.parse_duration = counters
+            .parse_duration
+            .saturating_add(metrics.parse_duration);
     }
 
     pub(crate) fn drain(&self, max_effects: usize) -> PaneDrain {
