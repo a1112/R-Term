@@ -33,6 +33,18 @@ impl NativeWindowApp {
         true
     }
 
+    fn defer_ime_cursor_area_for_frame(&self) -> bool {
+        cfg!(target_os = "windows")
+            && self.presentation_owner == PresentationOwner::GpuActive
+            && !self.frame_needs_full_repaint
+            && !self.pending_frame_damage.is_empty()
+            && !self.has_visible_split_layout()
+            && self.use_ime
+            && self.ime_preedit_rendering == NativeImePreeditRendering::Builtin
+            && self.ime_preedit.is_none()
+            && !self.dead_key_active
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_native_window_event(
         &mut self,

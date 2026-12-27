@@ -143,6 +143,70 @@ fn window_app_records_iterm_user_var_on_inactive_pane_metadata() {
     );
 }
 
+fn app_with_gpu_cursor_damage() -> NativeWindowApp {
+    let mut app = NativeWindowApp::new(None);
+    app.presentation_owner = PresentationOwner::GpuActive;
+    app.frame_needs_full_repaint = false;
+    app.pending_frame_damage = vec![DamageRegion::new(1, 2, 1, 1)];
+    app.use_ime = true;
+    app.ime_preedit_rendering = NativeImePreeditRendering::Builtin;
+    app
+}
+
+#[test]
+fn only_single_pane_windows_gpu_damage_can_defer_ime_positioning() {
+    let mut app = app_with_gpu_cursor_damage();
+    assert_eq!(
+        app.defer_ime_cursor_area_for_frame(),
+        cfg!(target_os = "windows")
+    );
+
+    for owner in [
+        PresentationOwner::Bootstrap,
+        PresentationOwner::GpuInitializing,
+        PresentationOwner::CpuFallback,
+    ] {
+        app.presentation_owner = owner;
+        assert!(!app.defer_ime_cursor_area_for_frame());
+    }
+    app.presentation_owner = PresentationOwner::GpuActive;
+    app.frame_needs_full_repaint = true;
+    assert!(!app.defer_ime_cursor_area_for_frame());
+    app.frame_needs_full_repaint = false;
+    app.pending_frame_damage.clear();
+    assert!(!app.defer_ime_cursor_area_for_frame());
+
+    app.dispatch_app_action(AppAction::SplitPane {
+        pane: app.app_shell.active_pane_id(),
+        direction: rterm_core::app_shell::SplitDirection::Right,
+        launch: None,
+    })
+    .unwrap();
+    app.frame_needs_full_repaint = false;
+    app.pending_frame_damage.push(DamageRegion::new(1, 2, 1, 1));
+    assert!(!app.defer_ime_cursor_area_for_frame());
+}
+
+#[test]
+fn ime_composition_and_dead_keys_keep_early_cursor_positioning() {
+    let mut app = app_with_gpu_cursor_damage();
+    app.handle_ime_preedit("拼");
+    assert!(!app.defer_ime_cursor_area_for_frame());
+    app.handle_ime_preedit("");
+    assert_eq!(
+        app.defer_ime_cursor_area_for_frame(),
+        cfg!(target_os = "windows")
+    );
+    app.dead_key_active = true;
+    assert!(!app.defer_ime_cursor_area_for_frame());
+    app.dead_key_active = false;
+    app.ime_preedit_rendering = NativeImePreeditRendering::System;
+    assert!(!app.defer_ime_cursor_area_for_frame());
+    app.ime_preedit_rendering = NativeImePreeditRendering::Builtin;
+    app.use_ime = false;
+    assert!(!app.defer_ime_cursor_area_for_frame());
+}
+
 #[test]
 fn pane_badge_skips_context_for_hidden_and_literal_badges() {
     let mut app = NativeWindowApp::new(None);
