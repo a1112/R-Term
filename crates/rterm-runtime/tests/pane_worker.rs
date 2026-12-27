@@ -571,7 +571,10 @@ fn incomplete_synchronized_output_answers_queries_without_publishing_a_frame() {
     assert_eq!(driver.accepted_writes(), b"\x1b[0n");
     assert_eq!(handle.submit_input(b"key".to_vec()), SubmitResult::Accepted);
     let barrier = recv_matching_notice(&mut hub, |notice| {
-        matches!(notice, PaneNotice::Wake(_) | PaneNotice::InputWriteCompleted { byte_count: 3, .. })
+        matches!(
+            notice,
+            PaneNotice::Wake(_) | PaneNotice::InputWriteCompleted { byte_count: 3, .. }
+        )
     });
     assert!(matches!(
         barrier,
@@ -584,10 +587,16 @@ fn incomplete_synchronized_output_answers_queries_without_publishing_a_frame() {
     recv_wake(&mut hub, token);
     let committed = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
     assert!(committed.snapshot_changed);
-    assert_ne!(committed.state.visible_digest, baseline.state.visible_digest);
+    assert_ne!(
+        committed.state.visible_digest,
+        baseline.state.visible_digest
+    );
     assert_eq!(committed.metrics.transport_bytes, close.len());
     let metrics = hub.publication_metrics(token).unwrap();
-    assert_eq!(metrics.source_bytes, (b"ready".len() + held.len() + close.len()) as u64);
+    assert_eq!(
+        metrics.source_bytes,
+        (b"ready".len() + held.len() + close.len()) as u64
+    );
     assert_eq!(metrics.max_batch_bytes, held.len());
     hub.shutdown();
 }
@@ -655,29 +664,48 @@ fn synchronized_effects_leave_the_last_completed_frame_available_before_release(
     driver.wait_until_accepted_write_len(4);
     assert_eq!(handle.submit_input(b"key".to_vec()), SubmitResult::Accepted);
     recv_matching_notice(&mut hub, |notice| {
-        matches!(notice, PaneNotice::InputWriteCompleted { byte_count: 3, .. })
+        matches!(
+            notice,
+            PaneNotice::InputWriteCompleted { byte_count: 3, .. }
+        )
     });
 
-    let drain = hub.drain_pane(token, usize::MAX).expect("committed frame and bell");
-    let frame = drain.frame.expect("completed frame before the second open update");
+    let drain = hub
+        .drain_pane(token, usize::MAX)
+        .expect("committed frame and bell");
+    let frame = drain
+        .frame
+        .expect("completed frame before the second open update");
     let cells = frame.snapshot.grid().row(0).unwrap().cells();
     assert_eq!((cells[0].text(), cells[1].text()), ("A", " "));
-    assert!(matches!(drain.effects[0].effect.kind(), RuntimeEffectKind::Bell { .. }));
+    assert!(matches!(
+        drain.effects[0].effect.kind(),
+        RuntimeEffectKind::Bell { .. }
+    ));
     assert_eq!(drain.completed_revision, Some(drain.effects[0].revision));
     assert!(frame.revision < drain.effects[0].revision);
 
     driver.push_read(ReadAction::bytes(b"\x1b]2;during update\x07"));
     recv_wake(&mut hub, token);
     let metadata_frame = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
-    assert_eq!(metadata_frame.snapshot.window_title(), Some("during update"));
-    assert_eq!(metadata_frame.snapshot.grid().row(0).unwrap().cells()[1].text(), " ");
+    assert_eq!(
+        metadata_frame.snapshot.window_title(),
+        Some("during update")
+    );
+    assert_eq!(
+        metadata_frame.snapshot.grid().row(0).unwrap().cells()[1].text(),
+        " "
+    );
 
     let size = TerminalSize::new(100, 30);
     assert_eq!(handle.resize(size), SubmitResult::Accepted);
     recv_wake(&mut hub, token);
     let resized = hub.drain_pane(token, usize::MAX).unwrap().frame.unwrap();
     assert_eq!(resized.snapshot.grid().size(), size);
-    assert_eq!(resized.snapshot.grid().row(0).unwrap().cells()[1].text(), " ");
+    assert_eq!(
+        resized.snapshot.grid().row(0).unwrap().cells()[1].text(),
+        " "
+    );
     assert!(resized.full_repaint);
 
     driver.push_read(ReadAction::bytes(b"\x1b[?2026l"));
@@ -865,7 +893,11 @@ fn effect_backpressure_wakes_before_the_worker_waits_for_mailbox_space() {
                 }
             }
             if drain.completed_revision.is_some() {
-                assert_eq!(bodies.len(), 3, "completion cannot overtake a blocked effect");
+                assert_eq!(
+                    bodies.len(),
+                    3,
+                    "completion cannot overtake a blocked effect"
+                );
                 assert!(drain.frame.is_some());
                 completed = true;
             } else {

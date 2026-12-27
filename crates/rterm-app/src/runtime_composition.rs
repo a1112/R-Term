@@ -1161,12 +1161,13 @@ mod tests {
 
     #[test]
     fn native_frame_acknowledgement_rearms_the_runtime_redraw_request() {
-        let (mut runtime, driver, pane) =
-            runtime_with_queued_output_batches(1, Arc::new(|| {}));
+        let (mut runtime, driver, pane) = runtime_with_queued_output_batches(1, Arc::new(|| {}));
         let first = runtime.poll().expect("drain first runtime frame");
-        assert!(first
-            .iter()
-            .any(|event| matches!(event, super::RuntimeHostEvent::RequestRedraw)));
+        assert!(
+            first
+                .iter()
+                .any(|event| matches!(event, super::RuntimeHostEvent::RequestRedraw))
+        );
         assert!(runtime.host.state().presentation.redraw_pending);
 
         runtime
@@ -1303,7 +1304,10 @@ mod tests {
         let payload = b"\x1b[?1000hX\x1b[?1000l".repeat(80);
         let (transport, driver) = ScriptedTransport::new(
             [ReadAction::bytes(payload.clone()), ReadAction::Block],
-            [WriteAction::accept(usize::MAX), WriteAction::accept(usize::MAX)],
+            [
+                WriteAction::accept(usize::MAX),
+                WriteAction::accept(usize::MAX),
+            ],
             [],
         );
         let pane = PaneId::new(201);
@@ -1359,10 +1363,14 @@ mod tests {
         );
         assert_eq!(observed, payload);
 
-        runtime.acknowledge_window_redraw().expect("clear the prior redraw");
+        runtime
+            .acknowledge_window_redraw()
+            .expect("clear the prior redraw");
         driver.push_reads([ReadAction::bytes(b"\x1b[?2026hheld\x07"), ReadAction::Block]);
         driver.wait_until_reader_blocked();
-        runtime.submit_input_to_pane(pane, b"held").expect("barrier input");
+        runtime
+            .submit_input_to_pane(pane, b"held")
+            .expect("barrier input");
         driver.wait_until_accepted_write_len("barrierheld".len());
         assert_eq!(driver.accepted_writes(), b"barrierheld");
 
@@ -1373,11 +1381,20 @@ mod tests {
                 break;
             }
         }
-        assert!(held_events.iter().any(|event| matches!(event, super::RuntimeHostEvent::Bell { count: 1, .. })));
-        assert!(held_events.iter().any(|event| matches!(event, super::RuntimeHostEvent::ModeChange {
-            change: rterm_runtime::TerminalModeChange::SynchronizedOutput(true), ..
-        })));
-        assert!(!held_events.iter().any(|event| matches!(event,
+        assert!(
+            held_events
+                .iter()
+                .any(|event| matches!(event, super::RuntimeHostEvent::Bell { count: 1, .. }))
+        );
+        assert!(held_events.iter().any(|event| matches!(
+            event,
+            super::RuntimeHostEvent::ModeChange {
+                change: rterm_runtime::TerminalModeChange::SynchronizedOutput(true),
+                ..
+            }
+        )));
+        assert!(!held_events.iter().any(|event| matches!(
+            event,
             super::RuntimeHostEvent::Frame { .. } | super::RuntimeHostEvent::RequestRedraw
         )));
     }

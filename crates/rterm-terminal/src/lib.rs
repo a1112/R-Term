@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 mod cell;
 mod grid;
 mod history;
@@ -293,10 +295,17 @@ pub struct InlineImageFragment {
     pub image_format: InlineImageFormat,
 }
 
+// Scrolled cells are immutable. Share their existing allocations across
+// presentation snapshots, keeping the mutable change sequence per snapshot.
+#[derive(Debug, PartialEq, Eq)]
+struct ScrollbackCells {
+    visible: Vec<Cell>,
+    reflow_overflow: Vec<Cell>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollbackLine {
-    cells: Vec<Cell>,
-    reflow_overflow: Vec<Cell>,
+    cells: Arc<ScrollbackCells>,
     wrapped: bool,
     sequence: SequenceNo,
 }
@@ -305,24 +314,21 @@ impl ScrollbackLine {
     #[must_use]
     pub(crate) fn from_grid_row(row: GridRow) -> Self {
         let (cells, reflow_overflow, wrapped, sequence) = row.into_parts();
-        Self {
-            cells,
-            reflow_overflow,
-            wrapped,
-            sequence,
-        }
+        Self::from_reflow_cells_wrapped(cells, reflow_overflow, wrapped, sequence)
     }
 
     #[must_use]
-    pub(crate) const fn from_reflow_cells_wrapped(
+    pub(crate) fn from_reflow_cells_wrapped(
         cells: Vec<Cell>,
         reflow_overflow: Vec<Cell>,
         wrapped: bool,
         sequence: SequenceNo,
     ) -> Self {
         Self {
-            cells,
-            reflow_overflow,
+            cells: Arc::new(ScrollbackCells {
+                visible: cells,
+                reflow_overflow,
+            }),
             wrapped,
             sequence,
         }
@@ -330,24 +336,24 @@ impl ScrollbackLine {
 
     #[must_use]
     pub fn cells(&self) -> &[Cell] {
-        &self.cells
+        &self.cells.visible
     }
 
     #[must_use]
     pub(crate) fn cells_with_reflow_overflow(&self) -> Vec<Cell> {
-        let mut cells = self.cells.clone();
-        cells.extend(self.reflow_overflow.iter().cloned());
+        let mut cells = self.cells.visible.clone();
+        cells.extend(self.reflow_overflow().iter().cloned());
         cells
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.cells.len()
+        self.cells().len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cells.is_empty()
+        self.cells().is_empty()
     }
 
     #[must_use]
@@ -362,7 +368,7 @@ impl ScrollbackLine {
 
     #[must_use]
     pub fn reflow_overflow(&self) -> &[Cell] {
-        &self.reflow_overflow
+        &self.cells.reflow_overflow
     }
 
     #[allow(dead_code)] // Consumed by the follow-up stable changed-row implementation.
@@ -751,6 +757,50 @@ mod tests {
         assert_eq!(scrollback_text(&terminal, 0), "ab  ");
         assert_eq!(row_text(&terminal, 0), "cd  ");
         assert_eq!(row_text(&terminal, 1), "ef  ");
+    }
+
+    #[test]
+    fn snapshots_share_scrolled_cells_but_keep_independent_change_sequences() {
+        let mut live = Terminal::new(TerminalSize::new(4, 2));
+        live.feed(b"ab\r\ncd\r\nef");
+        let snapshot = live.clone();
+        let saved = &snapshot.scrollback()[0];
+        let original_sequence = saved.last_change_seqno();
+        assert!(std::ptr::eq(saved.cells(), live.scrollback()[0].cells()));
+
+        live.mark_all_lines_changed();
+        assert!(live.scrollback()[0].last_change_seqno() > original_sequence);
+        assert_eq!(saved.last_change_seqno(), original_sequence);
+        assert!(std::ptr::eq(saved.cells(), live.scrollback()[0].cells()));
+
+        live.set_scrollback_limit(0);
+        assert!(live.scrollback().is_empty());
+        assert_eq!(scrollback_text(&snapshot, 0), "ab  ");
+        assert_eq!(row_text(&snapshot, 0), "cd  ");
+    }
+
+    #[test]
+    fn reflow_keeps_hidden_wide_cell_continuation_in_the_snapshot() {
+        let mut live = Terminal::new(TerminalSize::new(2, 1));
+        live.feed("\x1b[31m界\r\nx".as_bytes());
+        live.resize(TerminalSize::new(1, 1));
+        let snapshot = live.clone();
+        let saved = &snapshot.scrollback()[0];
+        assert_eq!(saved.cells()[0].text(), "界");
+        assert_eq!(saved.reflow_overflow().len(), 1);
+        assert!(std::ptr::eq(
+            saved.reflow_overflow(),
+            live.scrollback()[0].reflow_overflow()
+        ));
+
+        live.resize(TerminalSize::new(2, 1));
+        let restored = &live.scrollback()[0];
+        assert_eq!(restored.cells().len(), 2);
+        assert!(restored.cells()[1].is_continuation());
+        assert_eq!(restored.cells()[1].foreground, Color::Indexed(1));
+        assert_eq!(saved.cells().len(), 1);
+        assert!(saved.reflow_overflow()[0].is_continuation());
+        assert_eq!(saved.reflow_overflow()[0].foreground, Color::Indexed(1));
     }
 
     #[test]

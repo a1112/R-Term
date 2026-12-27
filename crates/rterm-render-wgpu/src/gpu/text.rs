@@ -242,7 +242,9 @@ fn prepare_block_row(
     cursor_foreground: Option<[u8; 4]>,
 ) -> Option<PreparedGpuRow> {
     let cells = snapshot.row_cells(row);
-    if !cells.iter().any(|cell| matches!(cell.text.as_ref(), "▀" | "▄"))
+    if !cells
+        .iter()
+        .any(|cell| matches!(cell.text.as_ref(), "▀" | "▄"))
         || cells.iter().any(|cell| {
             cell.continuation
                 || cell.columns != 1
@@ -250,7 +252,9 @@ fn prepare_block_row(
                 || cell.vertical_align != rterm_terminal::VerticalAlign::Baseline
                 || !matches!(cell.text.as_ref(), "▀" | "▄" | "█" | " ")
         })
-        || cells.windows(2).any(|pair| pair[0].column == pair[1].column)
+        || cells
+            .windows(2)
+            .any(|pair| pair[0].column == pair[1].column)
     {
         return None;
     }
@@ -265,8 +269,17 @@ fn prepare_block_row(
     let cursor = snapshot
         .cursor()
         .filter(|cursor| cursor.row == row && cursor.shape == rterm_terminal::CursorShape::Block);
-    for cell in cells.iter().filter(|cell| !cell.conceal && cell.text.as_ref() != " ") {
-        let rect = block_rect(geometry, row, usize::from(cell.column), 1, cell.text.as_ref());
+    for cell in cells
+        .iter()
+        .filter(|cell| !cell.conceal && cell.text.as_ref() != " ")
+    {
+        let rect = block_rect(
+            geometry,
+            row,
+            usize::from(cell.column),
+            1,
+            cell.text.as_ref(),
+        );
         let Some(rect) = rect.intersection(viewport) else {
             continue;
         };
@@ -304,7 +317,13 @@ fn prepare_block_row(
     Some(prepared)
 }
 
-fn block_rect(geometry: RenderGeometry, row: u16, column: usize, columns: usize, text: &str) -> PixelRect {
+fn block_rect(
+    geometry: RenderGeometry,
+    row: u16,
+    column: usize,
+    columns: usize,
+    text: &str,
+) -> PixelRect {
     let upper = geometry.cell_height.div_ceil(2);
     let (offset, height) = match text {
         "▀" => (0, upper),
@@ -313,10 +332,17 @@ fn block_rect(geometry: RenderGeometry, row: u16, column: usize, columns: usize,
     };
     PixelRect::new(
         geometry.content_x.saturating_add(
-            u32::try_from(column).unwrap_or(u32::MAX).saturating_mul(geometry.cell_width),
+            u32::try_from(column)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(geometry.cell_width),
         ),
-        geometry.content_y.saturating_add(u32::from(row).saturating_mul(geometry.cell_height)).saturating_add(offset),
-        u32::try_from(columns).unwrap_or(u32::MAX).saturating_mul(geometry.cell_width),
+        geometry
+            .content_y
+            .saturating_add(u32::from(row).saturating_mul(geometry.cell_height))
+            .saturating_add(offset),
+        u32::try_from(columns)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(geometry.cell_width),
         height,
     )
 }
@@ -889,9 +915,13 @@ impl GpuText {
         paint: &TextPaintConfig,
         report: &mut GpuTextPrepareReport,
     ) -> bool {
-        let Some(prepared) =
-            prepare_block_row(snapshot, row, geometry, paint, self.config.cursor_foreground)
-        else {
+        let Some(prepared) = prepare_block_row(
+            snapshot,
+            row,
+            geometry,
+            paint,
+            self.config.cursor_foreground,
+        ) else {
             return false;
         };
         report.custom_block_glyphs += prepared.custom_block_glyphs;
@@ -917,7 +947,11 @@ impl GpuText {
         for row in row_numbers {
             // The graph paints styled spaces and their decorations separately.
             // A background-only row has no visible glyph or cursor foreground.
-            if snapshot.row_cells(row).iter().all(|cell| cell.text.as_ref() == " ") {
+            if snapshot
+                .row_cells(row)
+                .iter()
+                .all(|cell| cell.text.as_ref() == " ")
+            {
                 self.row_cache.insert(row, PreparedGpuRow::default());
                 continue;
             }

@@ -2489,10 +2489,11 @@ impl Tab {
         }
         // The most recent direct split is the removed leaf's sibling. Promote
         // it into the vacant position and replay the older splits against it.
-        if let Some(promoted_index) = self.panes.iter().rposition(|pane| {
-            pane.split
-                .is_some_and(|split| split.source_pane == pane_id)
-        }) {
+        if let Some(promoted_index) = self
+            .panes
+            .iter()
+            .rposition(|pane| pane.split.is_some_and(|split| split.source_pane == pane_id))
+        {
             let mut promoted = self.panes.remove(promoted_index);
             let promoted_id = promoted.id();
             promoted.split = removed_split;
@@ -4380,8 +4381,18 @@ mod tests {
             let old_left = before[&PaneId::new(1)];
             let new_left = after[&PaneId::new(1)];
             assert_eq!(
-                (new_left.row, new_left.column, new_left.rows, new_left.columns),
-                (old_left.row, old_left.column, old_left.rows, old_left.columns)
+                (
+                    new_left.row,
+                    new_left.column,
+                    new_left.rows,
+                    new_left.columns
+                ),
+                (
+                    old_left.row,
+                    old_left.column,
+                    old_left.rows,
+                    old_left.columns
+                )
             );
             let old_child = before[&PaneId::new(3)];
             let new_child = after[&PaneId::new(3)];
@@ -4420,10 +4431,7 @@ mod tests {
                 pane: PaneId::new(2),
             })
             .unwrap();
-        assert_eq!(
-            shell.pane_ids(),
-            [1, 5, 3, 4, 6].map(PaneId::new)
-        );
+        assert_eq!(shell.pane_ids(), [1, 5, 3, 4, 6].map(PaneId::new));
         assert_eq!(shell.active_pane_id(), PaneId::new(6));
         let after = pane_layout_rects(shell.active_tab(), 120, 80);
         for id in [1, 3, 4].map(PaneId::new) {
