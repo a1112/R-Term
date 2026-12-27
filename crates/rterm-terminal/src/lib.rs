@@ -295,17 +295,25 @@ pub struct InlineImageFragment {
     pub image_format: InlineImageFormat,
 }
 
-// Scrolled cells are immutable. Share their existing allocations across
-// presentation snapshots, keeping the mutable change sequence per snapshot.
-#[derive(Debug, PartialEq, Eq)]
-struct ScrollbackCells {
+// Snapshots and scrollback share row contents. The live grid detaches only
+// the row it writes. Wrap flags and change sequences stay local to each row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowCells {
     visible: Vec<Cell>,
     reflow_overflow: Vec<Cell>,
 }
 
+impl RowCells {
+    fn with_reflow_overflow(&self) -> Vec<Cell> {
+        let mut cells = self.visible.clone();
+        cells.extend(self.reflow_overflow.iter().cloned());
+        cells
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollbackLine {
-    cells: Arc<ScrollbackCells>,
+    cells: Arc<RowCells>,
     wrapped: bool,
     sequence: SequenceNo,
 }
@@ -313,8 +321,12 @@ pub struct ScrollbackLine {
 impl ScrollbackLine {
     #[must_use]
     pub(crate) fn from_grid_row(row: GridRow) -> Self {
-        let (cells, reflow_overflow, wrapped, sequence) = row.into_parts();
-        Self::from_reflow_cells_wrapped(cells, reflow_overflow, wrapped, sequence)
+        let (cells, wrapped, sequence) = row.into_parts();
+        Self {
+            cells,
+            wrapped,
+            sequence,
+        }
     }
 
     #[must_use]
@@ -325,7 +337,7 @@ impl ScrollbackLine {
         sequence: SequenceNo,
     ) -> Self {
         Self {
-            cells: Arc::new(ScrollbackCells {
+            cells: Arc::new(RowCells {
                 visible: cells,
                 reflow_overflow,
             }),
@@ -341,9 +353,7 @@ impl ScrollbackLine {
 
     #[must_use]
     pub(crate) fn cells_with_reflow_overflow(&self) -> Vec<Cell> {
-        let mut cells = self.cells.visible.clone();
-        cells.extend(self.reflow_overflow().iter().cloned());
-        cells
+        self.cells.with_reflow_overflow()
     }
 
     #[must_use]
@@ -757,6 +767,49 @@ mod tests {
         assert_eq!(scrollback_text(&terminal, 0), "ab  ");
         assert_eq!(row_text(&terminal, 0), "cd  ");
         assert_eq!(row_text(&terminal, 1), "ef  ");
+    }
+
+    #[test]
+    fn scrolling_reuses_the_visible_row_from_the_previous_snapshot() {
+        let mut live = Terminal::new(TerminalSize::new(4, 2));
+        live.feed("界a\r\nbc".as_bytes());
+        let saved = live.clone();
+        let top = saved.grid().row(0).unwrap();
+        live.feed(b"\r\nd");
+        assert!(std::ptr::eq(top.cells(), live.scrollback()[0].cells()));
+        assert!(live.scrollback()[0].cells()[1].is_continuation());
+        assert!(saved.scrollback().is_empty());
+        live.set_scrollback_limit(0);
+        assert_eq!(top.cells()[0].text(), "界");
+        assert!(top.cells()[1].is_continuation());
+    }
+
+    #[test]
+    fn overwrite_clears_crossing_wide_spans_without_changing_the_saved_frame() {
+        let mut live = Terminal::new(TerminalSize::new(6, 2));
+        live.feed("\x1b[31m界中ab".as_bytes());
+        let saved = live.clone();
+
+        // The replacement overlaps a continuation on the left and a leader on the right.
+        live.feed("\r\x1b[C\x1b[32m文".as_bytes());
+        assert!(live.grid().get(0, 0).unwrap().is_blank());
+        assert_eq!(live.grid().get(0, 1).unwrap().text(), "文");
+        assert!(live.grid().get(0, 2).unwrap().is_continuation());
+        assert!(live.grid().get(0, 3).unwrap().is_blank());
+        live.feed("xé\x1b[b".as_bytes());
+        assert_eq!(live.grid().get(0, 3).unwrap().text(), "x");
+        for column in 4..=5 {
+            let cell = live.grid().get(0, column).unwrap();
+            assert_eq!(cell.text(), "é");
+            assert_eq!(cell.foreground, Color::Indexed(2));
+        }
+        assert_eq!(saved.grid().get(0, 0).unwrap().text(), "界");
+        assert_eq!(saved.grid().get(0, 2).unwrap().text(), "中");
+        assert_eq!(saved.grid().get(0, 4).unwrap().text(), "a");
+        assert_eq!(
+            saved.grid().get(0, 5).unwrap().foreground,
+            Color::Indexed(1)
+        );
     }
 
     #[test]

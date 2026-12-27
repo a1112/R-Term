@@ -89,12 +89,6 @@ const GRAPHITE_DIM: Color = Color::Rgb(0x80, 0x92, 0x97);
 const GRAPHITE_ACCENT: Color = Color::Rgb(0x75, 0xe1, 0xc1);
 const GRAPHITE_WARNING: Color = Color::Rgb(0xe8, 0xb7, 0x77);
 
-const ACTIONS: [(WorkspaceChromeAction, char); 3] = [
-    (WorkspaceChromeAction::Search, '⌕'),
-    (WorkspaceChromeAction::Split, '◫'),
-    (WorkspaceChromeAction::Settings, '⚙'),
-];
-
 pub(crate) fn frame_rows_for_layout(modern_tab_bar: bool, top_tab_bar_visible: bool) -> u16 {
     if modern_tab_bar && top_tab_bar_visible {
         WORKSPACE_CHROME_ROWS
@@ -159,32 +153,46 @@ pub(crate) fn action_cells(
 ) -> Vec<RenderCell> {
     let targets = action_targets(columns, right_reserved_columns);
     let mut cells = Vec::with_capacity(usize::from(ACTION_RESERVE_COLUMNS));
-    for (index, target) in targets.into_iter().enumerate() {
+    for target in targets {
         let hovered = hovered == Some(target.action);
         let background = if hovered {
             GRAPHITE_ACTION_HOVER
         } else {
             GRAPHITE_TITLEBAR_COLOR
         };
-        for column in target.start_column..target.end_column {
-            cells.push(styled_cell(
-                row,
-                column,
-                ' ',
-                GRAPHITE_FOREGROUND,
-                background,
-                false,
-            ));
+        let span = target.end_column.saturating_sub(target.start_column);
+        if span == 0 {
+            continue;
         }
-        if let Some(column) = target
-            .start_column
-            .checked_add(1)
-            .filter(|column| *column < target.end_column)
-        {
-            cells.push(styled_cell(
-                row,
-                column,
-                ACTIONS[index].1,
+        let first = cells.len();
+        let blank = styled_cell(
+            row,
+            target.start_column,
+            ' ',
+            GRAPHITE_FOREGROUND,
+            background,
+            false,
+        );
+        cells.extend((target.start_column..target.end_column).map(|column| {
+            let mut cell = blank.clone();
+            cell.column = column;
+            cell
+        }));
+
+        // Use the same grapheme layout as pane labels. The search icon needs
+        // two columns and must never overlap the neighboring hit target.
+        let icon = match target.action {
+            WorkspaceChromeAction::Search => "🔍",
+            WorkspaceChromeAction::Split => "◫",
+            WorkspaceChromeAction::Settings => "⚙",
+        };
+        let width = u16::try_from(icon.width()).expect("workspace icon width fits a column count");
+        if let Some(spare) = span.checked_sub(width) {
+            set_grapheme(
+                &mut cells[first..],
+                target.start_column + spare.div_ceil(2),
+                icon,
+                usize::from(width),
                 if hovered {
                     GRAPHITE_ACCENT
                 } else {
@@ -192,7 +200,7 @@ pub(crate) fn action_cells(
                 },
                 background,
                 false,
-            ));
+            );
         }
     }
     cells
@@ -342,7 +350,7 @@ fn paint_pane_header_controls(
         set_cell(
             cells,
             right.saturating_sub(1),
-            '⋯',
+            '…',
             GRAPHITE_MUTED,
             background,
             false,
@@ -531,4 +539,64 @@ fn styled_cell(row: u16, column: u16, ch: char, fg: Color, bg: Color, bold: bool
         bold,
         ..RenderStyle::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_icons_stay_in_their_hit_targets_even_when_clipped() {
+        for columns in 0_u16..=16 {
+            let cells = action_cells(0, columns, 3, Some(WorkspaceChromeAction::Search));
+            let available = columns.saturating_sub(3).min(ACTION_RESERVE_COLUMNS);
+            assert_eq!(cells.len(), usize::from(available));
+            assert!(
+                cells
+                    .windows(2)
+                    .all(|pair| pair[0].column + 1 == pair[1].column)
+            );
+            assert!(
+                cells
+                    .iter()
+                    .all(|cell| cell.column < columns.saturating_sub(3))
+            );
+            let search = cells.iter().find(|cell| cell.text.as_ref() == "🔍");
+            assert_eq!(search.is_some(), available >= 2);
+            if let Some(search) = search {
+                assert_eq!(search.columns, 2);
+                for column in [search.column, search.column + 1] {
+                    assert_eq!(
+                        action_at_column(column, columns, 3),
+                        Some(WorkspaceChromeAction::Search)
+                    );
+                }
+                assert!(
+                    cells
+                        .iter()
+                        .any(|cell| cell.column == search.column + 1 && cell.continuation)
+                );
+            } else {
+                assert!(cells.iter().all(|cell| !cell.continuation));
+            }
+        }
+    }
+
+    #[test]
+    fn pane_menu_uses_a_single_ellipsis_next_to_the_close_button() {
+        let cells = pane_header_cells(&PaneHeaderSpec {
+            row: 0,
+            column: 0,
+            columns: 24,
+            title: "shell",
+            shell: "",
+            cwd: "",
+            progress: "",
+            active: true,
+            attention: false,
+        });
+        assert_eq!(cells[22].text.as_ref(), "…");
+        assert_eq!(cells[22].columns, 1);
+        assert_eq!(cells[23].text.as_ref(), "×");
+    }
 }
