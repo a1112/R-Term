@@ -5038,8 +5038,14 @@ impl NativeWindowApp {
     fn pane_badge_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
         let mut cells = Vec::new();
         let active_tab = self.app_shell.active_tab();
-        let tab_context = self.tab_badge_context(active_tab, layout);
-        let host_context = local_badge_host_context();
+        // A tab's badge context includes selection and host data. Build it once
+        // per pass, and only for a visible badge with substitutions.
+        let context = std::cell::LazyCell::new(|| {
+            (
+                self.tab_badge_context(active_tab, layout),
+                local_badge_host_context(),
+            )
+        });
         for rect in &layout.panes {
             let Some(pane) = active_tab
                 .panes()
@@ -5048,7 +5054,7 @@ impl NativeWindowApp {
             else {
                 continue;
             };
-            let Some(badge) = self.pane_badge_text(pane, rect, &tab_context, &host_context) else {
+            let Some(badge) = self.pane_badge_text(pane, rect, || &context) else {
                 continue;
             };
 
@@ -5058,12 +5064,11 @@ impl NativeWindowApp {
         cells
     }
 
-    fn pane_badge_text(
+    fn pane_badge_text<'a>(
         &self,
         pane: &rterm_core::app_shell::Pane,
         rect: &PaneRenderRect,
-        tab_context: &TabBadgeContext<'_>,
-        host_context: &BadgeHostContext,
+        context: impl FnOnce() -> &'a (TabBadgeContext<'a>, BadgeHostContext),
     ) -> Option<String> {
         let badge_format = pane
             .badge_format()
@@ -5073,6 +5078,11 @@ impl NativeWindowApp {
             return None;
         }
 
+        if !badge_format.contains("\\(") {
+            return Some(badge_format.to_owned());
+        }
+
+        let (tab_context, host_context) = context();
         let session_name = self.pane_title(pane.id());
         let session_id = pane.id().get();
         let session_termid =
@@ -5081,7 +5091,15 @@ impl NativeWindowApp {
         let session_tty_name = self.pane_tty_name(pane.id());
         let session_job_name = pane_launch_display_program(pane.launch());
         let session_command_line = pane_launch_command_line(pane.launch());
-        let session_last_command = self.pane_last_command(pane.id());
+        // Looking up a command scans the scrollback. Resolve it only if the
+        // interpolator actually encounters a lastCommand variable, sharing
+        // all references to the active pane for the duration of this pass.
+        let pane_command = std::cell::OnceCell::new();
+        let session_command = if session_id == tab_context.current_session_id {
+            &tab_context.current_session_last_command
+        } else {
+            &pane_command
+        };
         let profile_name = pane_launch_profile_name(pane.launch());
         let terminal_icon_name = self.pane_terminal_icon_title(pane.id());
         let terminal_window_name = self.pane_terminal_window_title(pane.id());
@@ -5102,7 +5120,11 @@ impl NativeWindowApp {
                 session_name: session_name.as_deref(),
                 session_job_name,
                 session_command_line: &session_command_line,
-                session_last_command: session_last_command.as_deref(),
+                session_last_command: &|| {
+                    session_command
+                        .get_or_init(|| self.pane_last_command(pane.id()))
+                        .as_deref()
+                },
                 session_home_directory: host_context.home_directory.as_deref(),
                 profile_name,
                 session_username: host_context.username.as_deref(),
@@ -5129,9 +5151,12 @@ impl NativeWindowApp {
                 tab_current_session_command_line: tab_context
                     .current_session_command_line
                     .as_deref(),
-                tab_current_session_last_command: tab_context
-                    .current_session_last_command
-                    .as_deref(),
+                tab_current_session_last_command: &|| {
+                    tab_context
+                        .current_session_last_command
+                        .get_or_init(|| self.pane_last_command(self.app_shell.active_pane_id()))
+                        .as_deref()
+                },
                 tab_current_session_home_directory: host_context.home_directory.as_deref(),
                 tab_current_session_username: host_context.username.as_deref(),
                 tab_current_session_hostname: host_context.hostname.as_deref(),
@@ -5187,7 +5212,7 @@ impl NativeWindowApp {
             current_session_tty_name: self.pane_tty_name(active_pane).map(str::to_owned),
             current_session_job_name: current_session_launch.map(pane_launch_display_program),
             current_session_command_line: current_session_launch.map(pane_launch_command_line),
-            current_session_last_command: self.pane_last_command(active_pane),
+            current_session_last_command: std::cell::OnceCell::new(),
             current_session_terminal_icon_name: self.pane_terminal_icon_title(active_pane),
             current_session_terminal_window_name: self.pane_terminal_window_title(active_pane),
             current_session_path: tab_current_session_path(active_tab),

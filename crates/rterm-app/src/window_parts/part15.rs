@@ -64,7 +64,7 @@ struct BadgeInterpolationContext<'a> {
     session_name: Option<&'a str>,
     session_job_name: &'a str,
     session_command_line: &'a str,
-    session_last_command: Option<&'a str>,
+    session_last_command: &'a dyn Fn() -> Option<&'a str>,
     session_home_directory: Option<&'a str>,
     profile_name: Option<&'a str>,
     session_username: Option<&'a str>,
@@ -89,7 +89,7 @@ struct BadgeInterpolationContext<'a> {
     tab_current_session_name: Option<&'a str>,
     tab_current_session_job_name: Option<&'a str>,
     tab_current_session_command_line: Option<&'a str>,
-    tab_current_session_last_command: Option<&'a str>,
+    tab_current_session_last_command: &'a dyn Fn() -> Option<&'a str>,
     tab_current_session_home_directory: Option<&'a str>,
     tab_current_session_username: Option<&'a str>,
     tab_current_session_hostname: Option<&'a str>,
@@ -740,7 +740,7 @@ fn interpolate_session_process_badge_variable<'a>(
         output.push_str(context.session_command_line);
         Some(&rest[start + BADGE_SESSION_COMMAND_LINE_VARIABLE.len()..])
     } else if rest[start..].starts_with(BADGE_SESSION_LAST_COMMAND_VARIABLE) {
-        push_optional_badge_value(output, context.session_last_command);
+        push_optional_badge_value(output, (context.session_last_command)());
         Some(&rest[start + BADGE_SESSION_LAST_COMMAND_VARIABLE.len()..])
     } else {
         None
@@ -801,7 +801,7 @@ fn interpolate_tab_window_current_tab_current_session_badge_variable<'a>(
     } else if rest[start..]
         .starts_with(BADGE_TAB_WINDOW_CURRENT_TAB_CURRENT_SESSION_LAST_COMMAND_VARIABLE)
     {
-        push_optional_badge_value(output, context.tab_current_session_last_command);
+        push_optional_badge_value(output, (context.tab_current_session_last_command)());
         Some(
             &rest[start
                 + BADGE_TAB_WINDOW_CURRENT_TAB_CURRENT_SESSION_LAST_COMMAND_VARIABLE.len()..],
@@ -1180,7 +1180,7 @@ fn interpolate_tab_current_session_process_badge_variable<'a>(
         push_optional_badge_value(output, context.tab_current_session_command_line);
         Some(&rest[start + BADGE_TAB_CURRENT_SESSION_COMMAND_LINE_VARIABLE.len()..])
     } else if rest[start..].starts_with(BADGE_TAB_CURRENT_SESSION_LAST_COMMAND_VARIABLE) {
-        push_optional_badge_value(output, context.tab_current_session_last_command);
+        push_optional_badge_value(output, (context.tab_current_session_last_command)());
         Some(&rest[start + BADGE_TAB_CURRENT_SESSION_LAST_COMMAND_VARIABLE.len()..])
     } else {
         None
