@@ -77,6 +77,8 @@ impl NativeWindowApp {
         event_loop: &ActiveEventLoop,
         window_index: usize,
     ) -> Result<(), Box<dyn Error>> {
+        #[cfg(windows)]
+        self.configure_windows_frame(true);
         if let Some(size) = self.startup.initial_size_override {
             self.initial_cols = size.columns;
             self.initial_rows = size.rows;
@@ -107,8 +109,21 @@ impl NativeWindowApp {
             });
         #[cfg(target_os = "windows")]
         {
+            use winit::{platform::windows::IconExtWindows, window::Icon};
             window_attributes =
                 window_attributes.with_undecorated_shadow(chrome_policy.undecorated_shadow);
+            if self.windows_frame.enabled {
+                window_attributes = window_attributes
+                    .with_min_inner_size(winit::dpi::LogicalSize::new(360., 160.));
+            }
+            let icon = |dip| {
+                let size = winbar::px(dip, self.window_dpi);
+                Icon::from_resource(101, Some(PhysicalSize::new(size, size))).ok()
+                    .or_else(|| Icon::from_rgba(winbar::app_icon(size)?, size, size).ok())
+            };
+            window_attributes = window_attributes
+                .with_window_icon(icon(16))
+                .with_taskbar_icon(icon(32));
         }
         #[cfg(target_os = "macos")]
         {
@@ -211,6 +226,8 @@ impl NativeWindowApp {
         };
         self.acknowledge_cadence_redraw();
         self.window = Some(window);
+        #[cfg(windows)]
+        self.sync_windows_snap();
         #[cfg(target_os = "macos")]
         self.install_display_refresh();
         #[cfg(target_os = "macos")]

@@ -1,3 +1,8 @@
+#[cfg(windows)]
+include!("windows_workspace.rs");
+#[cfg(windows)]
+include!("windows_frame_input.rs");
+
 // Default ANSI colors of the dark desktop workspace (web/src/main.ts).
 const DESKTOP_DARK_ANSI: [Color; 16] = [
     Color::Rgb(0x0d, 0x11, 0x17),
@@ -50,6 +55,13 @@ fn desktop_workspace_outer_size(body_width: f64, body_height: f64) -> (f64, f64)
 }
 
 impl NativeWindowApp {
+    fn has_windows_frame(&self) -> bool {
+        #[cfg(windows)]
+        { self.windows_frame.enabled }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     fn default_window_line_height(&self) -> NativeLineHeight {
         if self.has_desktop_workspace() {
             // A 14-point face occupies a roughly 19.5-point row in the WebView.
@@ -69,6 +81,7 @@ impl NativeWindowApp {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
     fn has_desktop_workspace(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
@@ -144,7 +157,169 @@ impl NativeWindowApp {
         window.request_redraw();
     }
 
+    fn adjust_font_size(&mut self, action: WindowFontSizeAction) {
+        let terminal_size = self.window_terminal_size_for_layout();
+        let window_size = if self.has_windows_frame() {
+            PhysicalSize::new(self.frame_width, self.frame_height)
+        } else {
+            PhysicalSize::new(self.window_frame.width, self.window_frame.height)
+        };
+        match action {
+            WindowFontSizeAction::Decrease => {
+                self.font_size_scale /= FONT_SIZE_STEP;
+            }
+            WindowFontSizeAction::Increase => {
+                self.font_size_scale *= FONT_SIZE_STEP;
+            }
+            WindowFontSizeAction::Reset => {
+                self.font_size_scale = DEFAULT_FONT_SIZE_SCALE;
+            }
+        }
+        if self.has_windows_frame() {
+            self.font_size_scale = self.font_size_scale.clamp(0.5, 4.0);
+        }
+        self.apply_window_resize_increments();
+        let requested_size = if self.adjust_window_size_when_changing_font_size {
+            self.frame_size_for_terminal_size(terminal_size)
+        } else {
+            window_size
+        };
+        let frame_size = if self.adjust_window_size_when_changing_font_size {
+            self.window
+                .as_ref()
+                .and_then(|window| window.request_inner_size(requested_size))
+                .unwrap_or(requested_size)
+        } else {
+            requested_size
+        };
+        if let Err(error) = self.handle_window_resize(frame_size) {
+            eprintln!("font size resize failed: {error}");
+        }
+    }
+
+    fn reset_font_and_window_size(&mut self) {
+        self.font_size_scale = DEFAULT_FONT_SIZE_SCALE;
+        self.apply_window_resize_increments();
+        let requested_size = self.initial_frame_size();
+        let frame_size = self
+            .window
+            .as_ref()
+            .and_then(|window| window.request_inner_size(requested_size))
+            .unwrap_or(requested_size);
+        if let Err(error) = self.handle_window_resize(frame_size) {
+            eprintln!("reset font and window size failed: {error}");
+        }
+    }
+
+    fn initial_frame_size(&self) -> PhysicalSize<u32> {
+        self.frame_size_for_terminal_size(TerminalSize::new(self.initial_cols, self.initial_rows))
+    }
+
+    fn frame_size_for_terminal_size(&self, terminal_size: TerminalSize) -> PhysicalSize<u32> {
+        let terminal_width = u32::from(terminal_size.columns) * self.cell_width();
+        let terminal_height = u32::from(terminal_size.rows) * self.cell_height();
+        let padding = window_padding_pixels_for_terminal_size(
+            self.window_padding,
+            terminal_width,
+            terminal_height,
+            self.cell_width(),
+            self.cell_height(),
+            self.window_dpi,
+        );
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            return PhysicalSize::new(
+                terminal_width.saturating_add(padding.horizontal()),
+                terminal_height.saturating_add(padding.vertical())
+                    .saturating_add(self.windows_caption_height()),
+            );
+        }
+        let base = PhysicalSize::new(
+            terminal_width.saturating_add(padding.horizontal()),
+            u32::from(terminal_size.rows.saturating_add(TAB_BAR_ROWS).saturating_add(self.workspace_chrome_frame_rows()))
+                .saturating_mul(self.cell_height())
+                .saturating_add(padding.vertical()),
+        );
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.window && self.has_desktop_workspace() {
+            return self.frame_including_desktop_workspace(base, window.scale_factor(), TAB_BAR_ROWS);
+        }
+        base
+    }
+
+    fn window_resize_increment_cell_size(&self) -> PhysicalSize<u32> {
+        PhysicalSize::new(self.cell_width().max(1), self.cell_height().max(1))
+    }
+
+    fn window_resize_increments(&self) -> Option<PhysicalSize<u32>> {
+        (self.use_resize_increments && native_window_resize_increments_supported())
+            .then(|| self.window_resize_increment_cell_size())
+    }
+
+    fn apply_window_resize_increments(&self) {
+        if let Some(window) = &self.window {
+            window.set_resize_increments(self.window_resize_increments());
+        }
+    }
+
+    fn cell_width(&self) -> u32 {
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            return scaled_cell_dimension(9, self.windows_cell_scale() * self.cell_width.as_f64());
+        }
+        let dpi_scale = if self.modern_tab_bar_brand {
+            self.window_dpi_scale()
+        } else {
+            1.0
+        };
+        scaled_cell_dimension(
+            if self.modern_tab_bar_brand {
+                MODERN_CELL_WIDTH
+            } else {
+                CELL_WIDTH
+            },
+            dpi_scale
+                * self.font_size_scale_against_default()
+                * self.font_size_scale
+                * self.cell_width.as_f64(),
+        )
+    }
+
+    fn cell_height(&self) -> u32 {
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            return scaled_cell_dimension(19, self.windows_cell_scale() * self.line_height.as_f64());
+        }
+        let dpi_scale = if self.modern_tab_bar_brand {
+            self.window_dpi_scale()
+        } else {
+            1.0
+        };
+        scaled_cell_dimension(
+            if self.modern_tab_bar_brand {
+                MODERN_CELL_HEIGHT
+            } else {
+                CELL_HEIGHT
+            },
+            dpi_scale
+                * self.font_size_scale_against_default()
+                * self.font_size_scale
+                * self.line_height.as_f64(),
+        )
+    }
+
+    fn window_dpi_scale(&self) -> f64 {
+        f64::from(self.window_dpi.max(1)) / f64::from(DEFAULT_WINDOW_DPI)
+    }
+
     fn desktop_workspace_insets(&self, width: u32, height: u32) -> NativeWindowPaddingPixels {
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            return NativeWindowPaddingPixels {
+                top: self.windows_caption_height().min(height),
+                ..NativeWindowPaddingPixels::default()
+            };
+        }
         #[cfg(target_os = "macos")]
         if self.has_desktop_workspace() {
             #[cfg(not(test))]
@@ -198,7 +373,7 @@ impl NativeWindowApp {
 
     fn terminal_grid_for_frame(&self, width: u32, height: u32) -> TerminalSize {
         let ui = self.desktop_workspace_insets(width, height);
-        let rows = if self.has_desktop_workspace() {
+        let rows = if self.has_desktop_workspace() || self.has_windows_frame() {
             0
         } else {
             TAB_BAR_ROWS + self.workspace_chrome_frame_rows()

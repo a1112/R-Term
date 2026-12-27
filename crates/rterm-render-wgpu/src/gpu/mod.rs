@@ -22,6 +22,6 @@ pub(crate) use render_graph::TextureIdentity;
 pub use render_graph::{
     DEFAULT_GPU_IMAGE_BYTE_BUDGET, DEFAULT_GPU_INSTANCE_BYTE_BUDGET,
     DEFAULT_GPU_READBACK_BYTE_BUDGET, GpuLayerRenderer, InstanceUploadMetrics, RenderGraph,
-    TextureCacheMetrics,
+    TextureCacheMetrics, WindowSurface,
 };
 pub use text::{GpuTextAtlasMetrics, GpuTextConfig, GpuTextPrepareReport};

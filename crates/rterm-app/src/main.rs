@@ -1,4 +1,8 @@
 #![cfg_attr(
+    all(windows, feature = "windows-desktop", not(test)),
+    windows_subsystem = "windows"
+)]
+#![cfg_attr(
     test,
     expect(
         clippy::large_stack_arrays,

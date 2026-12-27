@@ -96,12 +96,12 @@ impl AppShell {
     /// Rebuild workspaces, tabs and split relationships with new pane models.
     #[must_use]
     pub fn from_window_layout(layout: WindowLayout, launch: PaneLaunch) -> Option<Self> {
-        let mut shell = Self::new(launch.clone());
+        let mut shell = Self::new(launch);
         shell.workspaces.clear();
         for workspace in layout.workspaces {
             let mut tabs = Vec::with_capacity(workspace.tabs.len());
             for layout in workspace.tabs {
-                let snapshot = layout.reconnect(&launch)?;
+                let snapshot = layout.reconnect(&shell.default_launch)?;
                 let pane_ids = (0..snapshot.panes.len())
                     .map(|_| shell.next_pane_id())
                     .collect::<Vec<_>>();

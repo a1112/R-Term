@@ -58,6 +58,17 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
+    /// Upgrade only the exact 96-DPI legacy default. Preserve the origin and
+    /// any hand-sized frame. New session records opt out even at this size.
+    #[cfg(windows)]
+    pub(super) fn upgrade_legacy_default(mut self) -> Self {
+        if (self.width, self.height, self.scale) == (828.0, 587.0, 1.0) {
+            self.width = 1113.0;
+            self.height = 626.0;
+        }
+        self
+    }
+
     fn is_valid(self) -> bool {
         [self.x, self.y, self.width, self.height, self.scale]
             .iter()
@@ -286,7 +297,7 @@ fn parse(text: &str) -> Option<Geometry> {
     geometry.is_valid().then_some(geometry)
 }
 
-fn load(path: &Path) -> Option<Geometry> {
+pub(super) fn load(path: &Path) -> Option<Geometry> {
     if fs::metadata(path).ok()?.len() > 512 {
         return None;
     }

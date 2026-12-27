@@ -1,4 +1,4 @@
-//! Narrow Win32 work-area query. This is the native shell's only unsafe boundary.
+//! Narrow Win32 work-area query.
 use windows_sys::Win32::{
     Foundation::RECT,
     Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
@@ -6,6 +6,7 @@ use windows_sys::Win32::{
 
 /// Returns the OS work rectangle in physical desktop coordinates.
 #[allow(unsafe_code)]
+#[must_use]
 pub fn query(monitor: HMONITOR) -> Option<(i32, i32, u32, u32)> {
     let empty = RECT {
         left: 0,
@@ -22,7 +23,7 @@ pub fn query(monitor: HMONITOR) -> Option<(i32, i32, u32, u32)> {
     // SAFETY: winit supplies a live HMONITOR. `info` is a correctly sized,
     // writable MONITORINFO for this synchronous, read-only OS query. No handle
     // is owned or retained; fields are inspected only after a successful BOOL.
-    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+    if unsafe { GetMonitorInfoW(monitor, &raw mut info) } == 0 {
         return None;
     }
     let width = u32::try_from(i64::from(info.rcWork.right) - i64::from(info.rcWork.left)).ok()?;

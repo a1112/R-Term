@@ -426,6 +426,10 @@ impl NativeWindowApp {
         self.apply_palette_config_overrides(overrides);
         self.apply_launch_domain_config_overrides(overrides);
         self.apply_protocol_config_overrides(overrides);
+        #[cfg(windows)]
+        if self.window.is_some() {
+            self.configure_windows_frame(false);
+        }
         #[cfg(target_os = "macos")]
         self.reconcile_desktop_workspace();
         let palette = self.native_resolved_palette();
@@ -2827,6 +2831,14 @@ impl NativeWindowApp {
         })
     }
 
+    fn grid_scrollbar(&self) -> Option<ScrollbackScrollbar> {
+        // The Windows strip owns a separate gutter outside the last PTY column.
+        if self.has_windows_frame() && self.config_overrides.window_padding.is_none() {
+            return None;
+        }
+        self.scrollback_scrollbar()
+    }
+
     fn apply_window_title(&self) {
         #[cfg(target_os = "macos")]
         self.sync_desktop_workspace();
@@ -3686,20 +3698,45 @@ impl NativeWindowApp {
 
     fn handle_ime_commit(&mut self, text: &str) -> io::Result<()> {
         self.ime_preedit = None;
+        #[cfg(windows)]
+        if self.windows_frame.menu.is_some() { return Ok(()); }
         self.dead_key_active = false;
         self.dead_key_text = None;
         if self.pane_inspection_input_barrier_active() {
             return Ok(());
         }
         if !self.use_ime || text.is_empty() {
+            if self.prompt_input_line.is_some() {
+                self.refresh_prompt_input();
+            }
             return Ok(());
         }
 
         self.hide_mouse_cursor_for_typing_if_needed();
+        if self.prompt_input_line.is_some() {
+            self.insert_prompt_text(text);
+            return Ok(());
+        }
+        if self.higher_level_ui_suppresses_pane_overlay() || self.debug_overlay_active {
+            if let Some(palette) = &self.command_palette {
+                let mut query = palette.query.clone();
+                query.push_str(text);
+                self.command_palette_set_query(query);
+            }
+            return Ok(());
+        }
+        if let Some(search) = self.active_ui.search().filter(|search| search.editing) {
+            let mut query = search.query.clone();
+            query.push_str(text);
+            self.update_search_query(&query);
+            return Ok(());
+        }
         self.write_pty_bytes(text.as_bytes())
     }
 
     fn handle_ime_preedit(&mut self, text: &str) {
+        #[cfg(windows)]
+        if self.windows_frame.menu.is_some() { self.ime_preedit = None; return; }
         if self.pane_inspection_input_barrier_active() {
             self.ime_preedit = None;
             return;
@@ -3770,6 +3807,47 @@ impl NativeWindowApp {
         modifiers
     }
 
+    // When a modal owns the keyboard, even an unbound key stays out of the PTY.
+    fn handle_modal_key_press(
+        &mut self, key: &Key, physical_key: PhysicalKey, modifiers: ModifiersState,
+    ) -> bool {
+        if self.close_confirmation.is_some() {
+            self.handle_close_confirmation_key(key, modifiers);
+        } else if self.confirmation.is_some() {
+            self.handle_confirmation_key(key, modifiers);
+        } else if self.prompt_input_line.is_some() {
+            self.prompt_pressed_keys.insert(physical_key);
+            self.handle_prompt_input_line_key(key, modifiers);
+        } else if self.input_selector.is_some() {
+            self.handle_input_selector_key(key, modifiers);
+        } else if self.command_palette.is_some() {
+            self.handle_command_palette_logical_key(key, modifiers);
+        } else if self.pane_select.is_some() {
+            self.handle_pane_select_key(key, modifiers);
+        } else if self.tab_navigator.is_some() {
+            self.handle_tab_navigator_key(key, modifiers);
+        } else if self.char_select.is_some() {
+            self.handle_char_select_key(key, modifiers);
+        } else if self.active_ui.quick_select().is_some() {
+            self.handle_quick_select_logical_key(key, modifiers);
+        } else {
+            match self.active_ui.copy_search_mode() {
+                Some(WindowCopySearchMode::Search) => {
+                    #[cfg(windows)]
+                    if self.windows_frame.enabled {
+                        self.prompt_pressed_keys.insert(physical_key);
+                    }
+                    self.handle_search_key(key, modifiers);
+                }
+                Some(WindowCopySearchMode::Copy) => {
+                    self.handle_copy_mode_key(key, modifiers);
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_keyboard_input_event(
         &mut self,
@@ -3793,6 +3871,11 @@ impl NativeWindowApp {
         // modifier mask loses Shift punctuation and native shortcuts.
 
         if state != ElementState::Pressed {
+            // Win32 and Kitty can report releases independently. Suppress
+            // releases for editor keystrokes, including the Enter that closed it.
+            if self.prompt_pressed_keys.remove(&physical_key) {
+                return Ok(());
+            }
             self.handle_keyboard_release_event(
                 logical_key,
                 physical_key,
@@ -3800,6 +3883,12 @@ impl NativeWindowApp {
                 modifiers,
                 key_event_kind,
             )?;
+            return Ok(());
+        }
+
+        #[cfg(windows)]
+        if self.windows_menu_key(logical_key) {
+            self.prompt_pressed_keys.insert(physical_key);
             return Ok(());
         }
 
@@ -3815,81 +3904,8 @@ impl NativeWindowApp {
 
         self.hide_mouse_cursor_for_typing_if_needed();
 
-        if self.close_confirmation.is_some() {
-            if self.handle_close_confirmation_key(logical_key, modifiers) {
-                return Ok(());
-            }
+        if self.handle_modal_key_press(logical_key, physical_key, modifiers) {
             return Ok(());
-        }
-
-        if self.confirmation.is_some() {
-            if self.handle_confirmation_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.prompt_input_line.is_some() {
-            if self.handle_prompt_input_line_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.input_selector.is_some() {
-            if self.handle_input_selector_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.command_palette.is_some() {
-            if self.handle_command_palette_logical_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.pane_select.is_some() {
-            if self.handle_pane_select_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.tab_navigator.is_some() {
-            if self.handle_tab_navigator_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.char_select.is_some() {
-            if self.handle_char_select_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        if self.active_ui.quick_select().is_some() {
-            if self.handle_quick_select_logical_key(logical_key, modifiers) {
-                return Ok(());
-            }
-            return Ok(());
-        }
-
-        match self.active_ui.copy_search_mode() {
-            Some(WindowCopySearchMode::Search) => {
-                self.handle_search_key(logical_key, modifiers);
-                return Ok(());
-            }
-            Some(WindowCopySearchMode::Copy) => {
-                if self.handle_copy_mode_key(logical_key, modifiers) {
-                    return Ok(());
-                }
-                return Ok(());
-            }
-            None => {}
         }
 
         if self.handle_debug_overlay_key(logical_key, modifiers) {
@@ -3919,6 +3935,14 @@ impl NativeWindowApp {
             modifiers,
             self.key_map_preference,
         );
+
+        #[cfg(windows)]
+        if self.windows_frame.enabled && !default_assignment_disabled
+            && self.handle_windows_shortcut(logical_key, modifiers)?
+        {
+            self.prompt_pressed_keys.insert(physical_key);
+            return Ok(());
+        }
 
         if !default_assignment_disabled
             && (self.handle_cycle_window_shortcut(logical_key, physical_key, modifiers)
@@ -3993,6 +4017,21 @@ impl NativeWindowApp {
             return Ok(());
         }
 
+        if !default_assignment_disabled
+            && modifiers == (ModifiersState::CONTROL | ModifiersState::SHIFT)
+            && window_key_assignment_matches_key_event(
+                "CTRL+SHIFT+J",
+                logical_key,
+                physical_key,
+                modifiers,
+                self.key_map_preference,
+            )
+        {
+            self.prompt_pressed_keys.insert(physical_key);
+            self.enter_command_line();
+            return Ok(());
+        }
+
         if !default_assignment_disabled && Self::command_palette_shortcut(logical_key, modifiers) {
             self.enter_command_palette_mode();
             return Ok(());
@@ -4019,7 +4058,10 @@ impl NativeWindowApp {
         if !default_assignment_disabled
             && let Some(destination) = window_copy_destination_for_shortcut(logical_key, modifiers)
         {
-            self.copy_selection_to(destination);
+            if self.copy_selection_to(destination) && self.has_windows_frame() {
+                self.clear_selection();
+                self.prompt_pressed_keys.insert(physical_key);
+            }
             return Ok(());
         }
 
@@ -5235,6 +5277,10 @@ impl NativeWindowApp {
     /// Draw the active search editor in the native status strip so search
     /// input remains visible even when the platform title bar is hidden.
     fn search_overlay_cells(&self) -> Vec<RenderCell> {
+        #[cfg(windows)]
+        if self.windows_find_layout().is_some() {
+            return Vec::new();
+        }
         let Some(search) = self.active_ui.search() else {
             return Vec::new();
         };
@@ -5286,7 +5332,7 @@ impl NativeWindowApp {
         // AppKit owns the footer, so overlay the last visible terminal row while
         // searching. The grid-based chrome has a dedicated status row below it.
         let row = self.terminal_frame_row_offset().saturating_add(
-            size.rows.saturating_sub(u16::from(self.has_desktop_workspace())),
+            size.rows.saturating_sub(u16::from(self.has_desktop_workspace() || self.has_windows_frame())),
         );
         let mut cells = (0..size.columns)
             .map(|column| ui_render_cell(row, column, ' ', foreground, background, true))
@@ -5348,6 +5394,10 @@ impl NativeWindowApp {
     }
 
     fn handle_search_key(&mut self, key: &Key, modifiers: ModifiersState) -> bool {
+        #[cfg(windows)]
+        if let Some(handled) = self.windows_find_key(key, modifiers) {
+            return handled;
+        }
         if let Some(source) = window_paste_source_for_shortcut(key, modifiers) {
             return self.paste_into_search(source);
         }
@@ -7368,6 +7418,22 @@ fn lua_window_effective_config_field_text_part3(
         }
 
         self.window_focused = focused;
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            if !focused {
+                self.windows_frame.press = None;
+                self.windows_frame.pressed_tab = None;
+                self.windows_frame.find_press = None;
+                self.windows_frame.find_hover = None;
+                self.windows_frame.drag_tab = None;
+                self.windows_frame.hover = None;
+                self.windows_frame.eat_release = None;
+                self.windows_frame.menu = None;
+                self.windows_frame.last_caption_click = None;
+                self.prompt_pressed_keys.clear();
+            }
+            self.windows_redraw();
+        }
         self.mouse_click_may_focus_window = focused;
         if !focused && let Some(UiKeyReleasePending::FullBarrier(key)) = self.ui_key_release_pending
         {

@@ -3996,9 +3996,9 @@
     #[test]
     fn window_app_renders_tab_bar_above_terminal_snapshot() {
         let mut app = NativeWindowApp::new(None);
-        app.handle_pty_output(b"live").unwrap();
         app.dispatch_app_action(AppAction::NewTab { launch: None })
             .unwrap();
+        app.handle_pty_output(b"live").unwrap();
 
         let snapshot = app.render_snapshot();
         let tab_bar = snapshot_row_text(&snapshot, 0, TERMINAL_COLUMNS);
@@ -4014,9 +4014,11 @@
     fn window_app_can_render_tab_bar_at_bottom() {
         let mut app = NativeWindowApp::new(None);
         app.window_focused = true;
-        app.handle_pty_output(b"live").unwrap();
+        app.handle_pty_output(b"first").unwrap();
         app.dispatch_app_action(AppAction::NewTab { launch: None })
             .unwrap();
+        assert_eq!(snapshot_char(&app.render_snapshot(), TAB_BAR_ROWS, 0), None);
+        app.handle_pty_output(b"live").unwrap();
         app.set_config_overrides(native_config_snapshot! {
             tab_bar_at_bottom: Some(true),
             ..NativeConfigSnapshot::default()
@@ -4047,14 +4049,15 @@
         );
 
         assert_eq!(app.active_tab_id(), rterm_core::TabId::new(1));
+        assert_eq!(snapshot_char(&app.render_snapshot(), 0, 0), Some('f'));
     }
 
     #[test]
     fn window_app_can_disable_tab_bar() {
         let mut app = NativeWindowApp::new(None);
-        app.handle_pty_output(b"live").unwrap();
         app.dispatch_app_action(AppAction::NewTab { launch: None })
             .unwrap();
+        app.handle_pty_output(b"live").unwrap();
         app.set_config_overrides(native_config_snapshot! {
             enable_tab_bar: Some(false),
             ..NativeConfigSnapshot::default()

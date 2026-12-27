@@ -1169,7 +1169,7 @@ pub(crate) fn prepare_catalog_frame_with_one_restart<T>(
     reason = "one app-owned transaction couples font preflight to one complete GPU text frame"
 )]
 #[cfg(not(feature = "rterm-legacy-0-1"))]
-fn prepare_gpu_text_frame(
+pub(crate) fn prepare_gpu_text_frame(
     font_repository: &mut PlatformFontRepository,
     renderer: &mut GpuLayerRenderer,
     snapshot: &TerminalRenderSnapshot,
@@ -2250,7 +2250,7 @@ fn bundled_emergency_text_backend(
     Ok(renderer)
 }
 
-fn bundled_emergency_font_config() -> rterm_fonts::FontConfig {
+pub(crate) fn bundled_emergency_font_config() -> rterm_fonts::FontConfig {
     rterm_fonts::FontConfig::new("Cascadia Mono")
         .with_fallbacks([
             "Cascadia Code",

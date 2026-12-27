@@ -4,6 +4,9 @@ const MAX_NATIVE_WINDOW_SESSION_BYTES: u64 = 1024 * 1024;
 #[derive(serde::Deserialize, serde::Serialize)]
 struct NativeWindowSession {
     version: u8,
+    #[cfg(windows)]
+    #[serde(default)]
+    windows_frame_v2: bool,
     windows: Vec<SavedNativeWindow>,
 }
 
@@ -53,12 +56,29 @@ impl NativeWindowManager {
             return self;
         };
         let session = NativeWindowSession::load(&path);
+        #[cfg(windows)]
+        let upgrade_frame = session.as_ref().is_none_or(|s|!s.windows_frame_v2)
+            && app.wants_windows_frame() && app.restore_native_window_size();
+        #[cfg(windows)]
+        if upgrade_frame && session.as_ref().is_none_or(|s|s.windows.is_empty()) {
+            // Last-window close can leave only the older geometry file.
+            app.startup.normal_geometry.set(app.native_window_geometry_path().as_deref()
+                .and_then(native_window_geometry::load)
+                .map(native_window_geometry::Geometry::upgrade_legacy_default));
+        }
         self.session_path = Some(path);
         if let Some(session) = session {
             let default_launch = app.app_shell.active_pane().launch().clone();
             let mut windows = session.windows.into_iter().filter_map(|window| {
                 let shell = AppShell::from_window_layout(window.layout, default_launch.clone())?;
-                Some((shell, window.geometry, window.focused))
+                let geometry = window.geometry;
+                #[cfg(windows)]
+                let geometry = if upgrade_frame {
+                    geometry.map(native_window_geometry::Geometry::upgrade_legacy_default)
+                } else {
+                    geometry
+                };
+                Some((shell, geometry, window.focused))
             });
             if let Some((shell, geometry, focused)) = windows.next() {
                 app.install_window_layout(shell, geometry);
@@ -158,6 +178,8 @@ impl NativeWindowManager {
         windows.sort_unstable_by_key(|app| app.app_window_id.get());
         let session = NativeWindowSession {
             version: NATIVE_WINDOW_SESSION_VERSION,
+            #[cfg(windows)]
+            windows_frame_v2: true,
             windows: windows
                 .into_iter()
                 .map(|app| SavedNativeWindow {

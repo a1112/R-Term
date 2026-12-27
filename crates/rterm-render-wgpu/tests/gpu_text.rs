@@ -411,9 +411,9 @@ fn gpu_paint_matches_cpu_for_faint_masks_color_emoji_and_blink_phases() {
         assert!(
             cpu_faint.saturating_mul(100) > cpu_normal.saturating_mul(35)
                 && cpu_faint.saturating_mul(100) < cpu_normal.saturating_mul(60)
-                && gpu_faint.saturating_mul(100) > gpu_normal.saturating_mul(8)
-                && gpu_faint.saturating_mul(100) < gpu_normal.saturating_mul(35),
-            "CPU sRGB and glyphon Accurate linear faint ratios left their matching semantic budgets for {normal:?}: cpu={cpu_faint}/{cpu_normal} gpu={gpu_faint}/{gpu_normal}"
+                && gpu_faint.saturating_mul(100) > gpu_normal.saturating_mul(35)
+                && gpu_faint.saturating_mul(100) < gpu_normal.saturating_mul(60),
+            "CPU and GPU should both dim sRGB bytes once for {normal:?}: cpu={cpu_faint}/{cpu_normal} gpu={gpu_faint}/{gpu_normal}"
         );
     }
 

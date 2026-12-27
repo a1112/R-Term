@@ -273,6 +273,63 @@ pub struct RenderGraph {
     next_sequence: u64,
 }
 
+/// A pixel-sized window surface, independent of terminal cells and scrollback.
+/// The immutable texture identity is computed once, including for a cursor-only redraw.
+#[derive(Clone, Debug)]
+pub struct WindowSurface {
+    image: Arc<DecodedImage>,
+    texture: TextureIdentity,
+}
+
+impl WindowSurface {
+    #[must_use]
+    pub fn new(width: u32, height: u32, pixels: Arc<[u8]>) -> Option<Self> {
+        let bytes = usize::try_from(u64::from(width) * u64::from(height))
+            .ok()?
+            .checked_mul(4)?;
+        if bytes == 0 || bytes != pixels.len() || bytes > DEFAULT_GPU_IMAGE_BYTE_BUDGET / 2 {
+            return None;
+        }
+        Some(Self {
+            texture: TextureIdentity::from_rgba(width, height, Arc::clone(&pixels)),
+            image: Arc::new(DecodedImage {
+                width,
+                height,
+                pixels,
+            }),
+        })
+    }
+
+    /// Blend the same straight-alpha pixels into the CPU fallback frame.
+    pub fn paint(&self, rgba: &mut [u8], frame_width: u32, x: u32, y: u32) {
+        if frame_width == 0 || x >= frame_width {
+            return;
+        }
+        let stride = frame_width as usize * 4;
+        let offset = x as usize * 4;
+        for (dst, src) in rgba.chunks_exact_mut(stride).skip(y as usize).zip(
+            self.image
+                .pixels
+                .chunks_exact(self.image.width as usize * 4),
+        ) {
+            for (d, s) in dst[offset..].chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                match s[3] {
+                    0 => (),
+                    255 => d.copy_from_slice(s),
+                    a => {
+                        let alpha = u16::from(a);
+                        for i in 0..3 {
+                            let mixed = u16::from(s[i]) * alpha + u16::from(d[i]) * (255 - alpha);
+                            d[i] = u8::try_from((mixed + 127) / 255).unwrap_or(u8::MAX);
+                        }
+                        d[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl RenderGraph {
     #[must_use]
     pub const fn new(width: u32, height: u32) -> Self {
@@ -331,10 +388,31 @@ impl RenderGraph {
         texture: TextureIdentity,
         destination: PixelRect,
     ) {
+        self.push_surface(decoded, texture, destination, GpuLayer::PaneBackground);
+    }
+
+    /// Window chrome has its own physical origin, outside the PTY's content clip.
+    pub fn push_window_surface(&mut self, surface: &WindowSurface, x: u32, y: u32) {
+        let image = &surface.image;
+        self.push_surface(
+            Arc::clone(image),
+            surface.texture.clone(),
+            PixelRect::new(x, y, image.width, image.height),
+            GpuLayer::Overlay,
+        );
+    }
+
+    fn push_surface(
+        &mut self,
+        decoded: Arc<DecodedImage>,
+        texture: TextureIdentity,
+        destination: PixelRect,
+        layer: GpuLayer,
+    ) {
         let sequence = self.allocate_sequence();
         self.nodes.push(GraphNode::TextureImage {
             sequence,
-            layer: GpuLayer::PaneBackground,
+            layer,
             texture: Some(texture),
             plan: Arc::new(ImageDrawPlan {
                 destination_x: destination.x,

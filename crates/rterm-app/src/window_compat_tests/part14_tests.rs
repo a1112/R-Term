@@ -2779,6 +2779,130 @@
     }
 
     #[test]
+    fn native_command_line_commits_ime_and_win32_keys_once() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = NativeWindowApp::new(None);
+        app.writer = Some(Box::new(SharedWriter(Arc::clone(&written))));
+        app.handle_pty_output(b"\x1b[?9001h").unwrap();
+        let key = |app: &mut NativeWindowApp, logical: Key, code| {
+            let physical = PhysicalKey::Code(code);
+            app.handle_keyboard_input_event(
+                &logical, physical, None, ElementState::Pressed, KittyKeyEventKind::Press,
+            ).unwrap();
+            app.handle_keyboard_input_event(
+                &logical, physical, None, ElementState::Released, KittyKeyEventKind::Release,
+            ).unwrap();
+        };
+        app.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        key(&mut app, Key::Character("J".into()), WinitKeyCode::KeyJ);
+        app.modifiers = ModifiersState::empty();
+        assert!(app.prompt_input_line.is_some());
+        key(&mut app, Key::Character("a".into()), WinitKeyCode::KeyA);
+        key(&mut app, Key::Named(NamedKey::Space), WinitKeyCode::Space);
+        app.handle_ime_preedit("拼");
+        let strip = app.prompt_strip().unwrap();
+        assert!(strip.cells().iter().any(|cell| cell.ch == '拼' && cell.underline));
+        let (rect, row, col) = app.ime_cursor_target().unwrap();
+        assert_eq!((rect.row + row, col), (strip.row, strip.caret));
+        assert!(app.render_snapshot().cursor.is_none());
+        key(&mut app, Key::Named(NamedKey::Enter), WinitKeyCode::Enter);
+        assert!(app.prompt_input_line.is_some());
+        app.handle_ime_commit("中文").unwrap();
+        assert!(!app.effective_window_title().contains("中文"));
+        assert!(written.lock().unwrap().is_empty());
+        key(&mut app, Key::Named(NamedKey::Enter), WinitKeyCode::Enter);
+        assert_eq!(written.lock().unwrap().as_slice(), "a 中文\r".as_bytes());
+        assert!(app.prompt_input_line.is_none());
+    }
+
+    #[test]
+    fn native_command_line_paste_cancel_and_target_guard() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = NativeWindowApp::new(None);
+        app.writer = Some(Box::new(SharedWriter(Arc::clone(&written))));
+        app.clipboard_reader = Box::new(|| Some("one\r\ntwo\nthree\x1b\0".to_owned()));
+        app.enter_command_line();
+        app.handle_prompt_input_line_key(&Key::Character("v".into()), ModifiersState::CONTROL);
+        assert_eq!(app.prompt_input_line.as_ref().unwrap().input, "one two three");
+        app.handle_prompt_input_line_key(&Key::Named(NamedKey::Escape), ModifiersState::empty());
+        assert!(app.prompt_input_line.is_none());
+        app.enter_command_line();
+        app.submit_prompt_input_line(Some("   ".to_owned()));
+        app.enter_command_line();
+        app.prompt_input_line.as_mut().unwrap().command_target = Some(rterm_core::PaneId::new(999));
+        app.submit_prompt_input_line(Some("stale".to_owned()));
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_command_line_scrolls_at_grapheme_boundaries() {
+        let mut app = NativeWindowApp::new(None);
+        app.enter_command_line();
+        app.insert_prompt_text("first 界e\u{301}👩‍💻!");
+        let prompt = app.prompt_input_line.as_mut().unwrap();
+        prompt.edit(NamedKey::ArrowLeft);
+        prompt.edit(NamedKey::Backspace);
+        prompt.edit(NamedKey::ArrowLeft);
+        prompt.edit(NamedKey::Delete);
+        assert_eq!(prompt.input, "first 界!");
+        prompt.edit(NamedKey::Home);
+        prompt.edit(NamedKey::ArrowRight);
+        prompt.insert("x");
+        assert_eq!(prompt.input, "fxirst 界!");
+        prompt.edit(NamedKey::End);
+        for columns in 1..=80 {
+            let strip = prompt.strip(3, columns, "候选");
+            let cells = strip.cells();
+            assert_eq!(cells.len(), usize::from(columns));
+            assert_eq!(cells[usize::from(strip.caret)].ch, '│');
+            for (index, cell) in cells.iter().enumerate() {
+                assert!(index + usize::from(cell.columns) <= cells.len());
+                if cell.continuation {
+                    assert!(index > 0 && cells[index - 1].columns > 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_command_line_does_not_leak_ime_from_other_editors() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut app = NativeWindowApp::new(None);
+        app.writer = Some(Box::new(SharedWriter(Arc::clone(&written))));
+        app.enter_prompt_input_line_mode(WindowPromptInputLineOptions::default());
+        app.handle_ime_commit("中文").unwrap();
+        assert_eq!(app.prompt_input_line.as_ref().unwrap().input, "中文");
+        app.exit_prompt_input_line_mode();
+        app.enter_search_mode();
+        app.handle_ime_commit("查找").unwrap();
+        assert_eq!(app.active_ui.search().unwrap().query, "查找");
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn native_command_line_status_hit_area_matches_painted_columns() {
+        use super::workspace_chrome::{action_at_column, action_cells, command_columns, status_cells};
+        for width in [20, 71, 72, 79, 80, 120, 240] {
+            let actions = action_cells(0, width, 3, None);
+            assert!(actions.iter().all(|cell| action_at_column(cell.column, width, 3).is_some()));
+            assert!(actions.windows(2).all(|pair| pair[0].column < pair[1].column));
+            if cfg!(windows) {
+                assert!(actions.iter().all(|cell| cell.ch != '⌕'));
+            }
+            let cells = status_cells(4, width, "local", r"C:\bin\pwsh.exe", 120, 30, "GPU");
+            if let Some(range) = command_columns(width) {
+                let text = range.map(|col| cells[usize::from(col)].ch).collect::<String>();
+                assert_eq!(text.trim(), ">_ Command");
+                let label: String = cells.iter().map(|cell| cell.ch).collect();
+                assert!(label.contains("pwsh.exe"));
+                assert!(!label.contains("C:"));
+            } else {
+                assert!(width < 72);
+            }
+        }
+    }
+
+    #[test]
     fn window_app_ime_commits_fullwidth_punctuation_once() {
         let written = Arc::new(Mutex::new(Vec::new()));
         let mut app = NativeWindowApp::new(None);

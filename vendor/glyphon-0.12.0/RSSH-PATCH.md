@@ -12,3 +12,7 @@ R-SSH carries two narrow integration changes:
 
 The Windows dependency pin keeps `gpu-allocator` and `wgpu-hal` on the same
 Windows crate ABI selected by wgpu 30.
+
+R-Term exposes `with_color_mode_and_max_bytes` to apply the same cap to the
+byte-preserving atlas used with non-sRGB terminal swapchains. The original
+constructor retains its accurate-color default.

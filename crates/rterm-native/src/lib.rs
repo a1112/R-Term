@@ -24,6 +24,8 @@ mod state;
 pub mod tabs;
 #[cfg(target_os = "windows")]
 pub mod window_work_area_windows;
+#[cfg(windows)]
+pub mod windows_chrome;
 
 pub use commands::CommandIntent;
 pub use controller::reduce;
