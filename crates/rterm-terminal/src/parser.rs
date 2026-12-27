@@ -4415,11 +4415,12 @@ impl Terminal {
         let column = self.cursor_column;
         let row = self.cursor_row;
         for target in column..column.saturating_add(write_width) {
-            self.clear_grapheme_span_at(row, target);
+            self.clear_wide_span_at(row, target);
         }
         let history_row = self.scrollback.len().saturating_add(usize::from(row));
         let mut cell = self.style.clone();
-        cell.set_text(ch.to_string(), saturating_u8(width));
+        let grapheme = SmolStr::new(ch.encode_utf8(&mut [0; 4]));
+        cell.set_text(grapheme.clone(), saturating_u8(width));
 
         if self.set_grid_cell(row, column, cell) {
             self.clear_kitty_placeholder_cells(history_row, column, write_width);
@@ -4445,7 +4446,7 @@ impl Terminal {
 
             self.record_damage(DamageRegion::new(column, row, write_width, 1));
             self.advance_cursor(write_width);
-            self.last_printable = Some(SmolStr::new(ch.to_string()));
+            self.last_printable = Some(grapheme);
             self.nfc_last_printable_cell = Some((row, column));
             if ch == KITTY_UNICODE_PLACEHOLDER {
                 self.pending_kitty_placeholder = Some(PendingKittyPlaceholder {
@@ -6590,6 +6591,11 @@ impl Terminal {
         let source_row = self.scrollback.len().saturating_add(usize::from(row));
         if !selective {
             self.clear_kitty_placeholder_cells(source_row, start_column, end_column - start_column);
+            if start_column == 0 && end_column == columns {
+                self.grid.clear_row(row, &self.blank_cell(), self.seqno);
+                self.record_damage(DamageRegion::new(0, row, columns, 1));
+                return;
+            }
         }
         for column in start_column..end_column {
             if selective
@@ -6624,10 +6630,15 @@ impl Terminal {
         cell
     }
 
-    fn clear_grapheme_span_at(&mut self, row: u16, column: u16) {
-        let Some(cell) = self.grid.get(row, column).cloned() else {
+    fn clear_wide_span_at(&mut self, row: u16, column: u16) {
+        let Some(cell) = self.grid.get(row, column) else {
             return;
         };
+        // A single-column cell is overwritten in full. A wide span may
+        // leave a leader or continuation outside the replacement range.
+        if cell.columns() == 1 {
+            return;
+        }
         let leader = match cell.content() {
             crate::CellContent::Continuation { leader_delta } => {
                 column.saturating_sub(u16::from(*leader_delta))
@@ -6671,7 +6682,7 @@ impl Terminal {
             if valid {
                 column += width;
             } else {
-                self.clear_grapheme_span_at(row, column);
+                self.clear_wide_span_at(row, column);
                 column += 1;
             }
         }
@@ -7008,24 +7019,12 @@ fn reflow_main_screen(
         })
         .collect::<Vec<_>>();
 
-    let mut reflowed_grid = TerminalGrid::new_with_seqno(size, seqno);
-    for (row, (mut reflowed_row, wrapped)) in rows.into_iter().enumerate() {
-        let Ok(row) = u16::try_from(row) else {
-            break;
-        };
-        reflowed_row
-            .cells
-            .resize(usize::from(size.columns), Cell::default());
-        for (column, cell) in reflowed_row.cells.into_iter().enumerate() {
-            let Ok(column) = u16::try_from(column) else {
-                break;
-            };
-            reflowed_grid.set(row, column, cell);
-        }
-        reflowed_grid.set_reflow_overflow(row, reflowed_row.reflow_overflow);
-        reflowed_grid.set_row_wrapped(row, wrapped);
-        reflowed_grid.set_row_last_change_seqno(row, seqno);
-    }
+    let reflowed_grid = TerminalGrid::from_rows(
+        size,
+        seqno,
+        rows.into_iter()
+            .map(|(row, wrapped)| (row.cells, row.reflow_overflow, wrapped)),
+    );
 
     scrollback.rebuild(reflowed_scrollback);
     *grid = reflowed_grid;
