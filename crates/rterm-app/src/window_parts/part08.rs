@@ -7536,7 +7536,6 @@ impl NativeWindowApp {
         self.renderer.set_cursor_opacity(opacity);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn draw_frame(&mut self, event_loop: &ActiveEventLoop) {
         self.acknowledge_cadence_redraw();
         #[cfg(feature = "native-frame-trace")]
@@ -7551,7 +7550,22 @@ impl NativeWindowApp {
             return;
         }
         self.refresh_renderer_animation_clock();
-        self.update_ime_cursor_area();
+
+        // Win32 synchronously positions the composition and candidate windows.
+        // Let an ordinary GPU echo reach the presentation queue first. Keep the
+        // update in this event even if rendering skips a frame or falls back.
+        let defer_ime = self.defer_ime_cursor_area_for_frame();
+        if !defer_ime {
+            self.update_ime_cursor_area();
+        }
+        self.draw_frame_contents(event_loop);
+        if defer_ime {
+            self.update_ime_cursor_area();
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn draw_frame_contents(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_cursor_opacity_for_overlay();
         let scrollbar = self.scrollback_scrollbar();
         let surface_geometry = self.render_geometry();
