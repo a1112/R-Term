@@ -1,0 +1,401 @@
+/* Match the Windows Rust title strip in CSS pixels. Only the Windows Tauri
+   entry point sets this attribute. Browser and macOS keep their session rail. */
+html[data-windows-frame] {
+  --caption: 40px;
+  --toolbar-height: var(--caption);
+  --workspace-inset: 8px;
+  --mono: 'Cascadia Mono', Consolas, monospace;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  background: var(--terminal);
+}
+
+html[data-windows-frame][data-theme='dark'] {
+  --window: #2d2d2d;
+  --menu: #282828;
+  --line: #414141;
+  --edge: #484848;
+  --hover: #3d3d3d;
+  --accent-wash: #3d3d3d;
+  --accent: #60cdff;
+  --accent-edge: #60cdff;
+  --muted: #bebebe;
+  --text: #f6f6f6;
+  --terminal: #0c0c0c;
+  --terminal-text: #ccc;
+  --terminal-header: #161a1b;
+  --terminal-line: #4f4f4f;
+  --terminal-muted: #aaa;
+  --terminal-accent: #7ce8ce;
+}
+
+html[data-windows-frame][data-theme='dark'][data-win-blurred] { --window: #282828; }
+html[data-windows-frame][data-window-fullscreen] { --caption: 0px; }
+html[data-windows-frame] .terminal-shell {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+[data-windows-frame] .console-workbench {
+  display: flex;
+  min-width: 0;
+}
+
+[data-windows-frame] .console-main { flex: 1; position: relative; }
+[data-windows-frame] :is(.session-rail, .pane-header, .header-tools, .workspace-context > *) { display: none; }
+[data-windows-frame][data-window-fullscreen] .terminal-header { display: none; }
+[data-windows-frame] .terminal-header {
+  gap: 0;
+  color: var(--text);
+  background: var(--window);
+  padding: 0 0 0 8px;
+  border: 0;
+  align-items: end;
+  -webkit-app-region: no-drag;
+}
+[data-windows-frame] .workspace-context { align-self: stretch; min-width: 0; }
+[data-windows-frame] .session-tabs {
+  height: 32px;
+  gap: 0;
+  flex: none;
+  flex-direction: row;
+  padding: 0;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+[data-windows-frame] .session-tab {
+  width: var(--win-tab-width, 240px);
+  max-width: none;
+  min-height: 0;
+  height: 32px;
+  gap: 9px;
+  padding: 0 0 0 9px;
+  border-radius: 8px 8px 0 0;
+  font: 600 12px/16px 'Segoe UI', sans-serif;
+  color: var(--text);
+  cursor: default;
+}
+[data-windows-frame] .session-tab[data-active='true'] {
+  background: var(--terminal);
+  color: var(--terminal-text);
+}
+[data-windows-frame][data-theme='dark'] .session-tab[data-active='true'] { color: var(--text); }
+[data-windows-frame][data-win-blurred] .session-tabs .session-tab { color: var(--muted); }
+[data-windows-frame] .session-tab::before {
+  content: '';
+  width: 16px;
+  flex: 0 0 16px;
+  height: 14px;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px #adadad;
+  background: linear-gradient(#9399a4 0 2px, #161a20 2px);
+}
+[data-windows-frame] .session-tab[data-shell='powershell']::before {
+  background: linear-gradient(#a0a7b2 0 2px, #1768bd 2px, #194781);
+}
+[data-windows-frame] .session-tab .session-tab-state {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  width: auto;
+  height: auto;
+  background: transparent;
+  color: white;
+  font: 500 8px/10px var(--mono);
+}
+[data-windows-frame] .session-tab-state::before { content: '>_'; }
+[data-windows-frame] .session-tab:is([data-state=failed],[data-state=exited]) .session-tab-state::before { content: '×'; color: #ff8787; }
+[data-windows-frame] .session-tab[data-active='true']::after { display: none; }
+[data-windows-frame] .session-tab:not([data-active=true]):not(:has(+ [data-active=true]))::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  width: 1px;
+  height: 16px;
+  background: var(--edge);
+}
+[data-windows-frame] .session-tab[data-drop=before] { box-shadow: inset 2px 0 var(--accent); }
+[data-windows-frame] .session-tab[data-drop=after] { box-shadow: inset -2px 0 var(--accent); }
+.win-rename {
+  position: absolute;
+  inset: 4px 4px 4px 24px;
+  width: calc(100% - 28px);
+  border: 0;
+  border-bottom: 2px solid var(--accent);
+  color: var(--text);
+  background: var(--window);
+}
+
+[data-windows-frame] .window-controls {
+  align-self: stretch;
+  gap: 0;
+  padding: 0;
+  border: 0;
+}
+[data-windows-frame] :is(.window-control, .session-tab-close, .new-session, .win-dropdown, .win-arrow, .win-cross) {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: default;
+  color: inherit;
+  font-size: 0;
+  -webkit-app-region: no-drag;
+}
+[data-windows-frame] .window-control {
+  height: 40px;
+  width: 46px;
+  border-radius: 0;
+}
+[data-windows-frame] :is(.window-control, .session-tab-close, .new-session, .win-dropdown, .win-arrow):hover { background: rgb(128 128 128 / 22%); }
+[data-windows-frame] .window-control:active { background: rgb(128 128 128 / 33%); }
+[data-windows-frame] .window-control-close:hover { background: #c42b1c; color: white; }
+[data-windows-frame] .window-control-close:active { background: #b12518; }
+[data-windows-frame] .session-tab-close {
+  width: 26px;
+  height: 26px;
+  margin: 0 3px 0 -6px;
+  opacity: 1;
+}
+[data-windows-frame] .new-session,
+[data-windows-frame] .win-dropdown,
+[data-windows-frame] .win-arrow {
+  height: 28px;
+  width: 28px;
+  margin-bottom: 2px;
+  border-radius: 4px;
+}
+[data-windows-frame] .new-session { margin-inline: 4px; }
+[data-windows-frame] .win-arrow { width: 24px; }
+[data-windows-frame] .win-dropdown::after {
+  position: absolute;
+  content: '';
+  left: 0;
+  top: 4px;
+  height: 20px;
+  border-left: 1px solid var(--line);
+}
+[data-windows-frame] :is(.win-dropdown, .win-arrow, #search-previous, #search-next)::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid;
+  border-bottom: 1px solid;
+  transform: translateY(-1px) rotate(45deg);
+}
+.win-arrow.win-prev::before { rotate: 90deg; }
+.win-arrow.win-next::before { rotate: -90deg; }
+[data-windows-frame] :is(#window-minimize, #window-close, .session-tab-close, .new-session, .win-cross)::before,
+[data-windows-frame] :is(#window-close, .session-tab-close, .new-session, .win-cross)::after {
+  content: '';
+  position: absolute;
+  width: 10px;
+  height: 1px;
+  background: currentColor;
+}
+[data-windows-frame] :is(#window-close, .session-tab-close, .win-cross)::before { transform: rotate(45deg); }
+[data-windows-frame] :is(#window-close, .session-tab-close, .win-cross)::after { transform: rotate(-45deg); }
+[data-windows-frame] :is(#window-close, .win-cross)::before,
+[data-windows-frame] :is(#window-close, .win-cross)::after { width: 14px; }
+[data-windows-frame] .new-session::after { transform: rotate(90deg); }
+[data-windows-frame] #window-maximize::before,
+[data-windows-frame][data-window-expanded] #window-maximize::after {
+  content: '';
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border: 1px solid;
+}
+[data-windows-frame][data-window-expanded] #window-maximize::before { transform: translate(1px,-1px); }
+[data-windows-frame][data-window-expanded] #window-maximize::after {
+  transform: translate(-1px,1px);
+  background: var(--window);
+}
+
+/* Divide the grid before adding xterm's 14px scrollbar gutter. FitAddon
+   floors fractional CSS sizes, so leave 1px of slack at the trailing edges. */
+[data-windows-frame] .terminal-workspace {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  padding: 8px 24px 7px 8px;
+}
+[data-windows-frame] :is(.terminal-pane, .split-child) { overflow: visible; }
+[data-windows-frame] .pane-terminal { padding: 0; margin-right: -14px; }
+[data-windows-frame] .xterm .xterm-viewport { background: var(--terminal); }
+[data-windows-frame] .workspace-view:not([data-zoomed]) .split-node[data-direction=horizontal] > :first-child .terminal-pane {
+  overflow: hidden;
+}
+[data-windows-frame] .workspace-view:not([data-zoomed]) .split-node[data-direction=horizontal] > :first-child .scrollbar.vertical {
+  transform: translateX(-14px);
+}
+[data-windows-frame] .terminal-container { position: relative; }
+[data-windows-frame] .xterm .xterm-scrollable-element > .shadow { display: none; }
+[data-windows-frame] .xterm .scrollbar.vertical .slider { border-radius: 8px; transform: scaleX(.45); }
+[data-windows-frame] .split-divider { flex-basis: 6px; background: transparent; }
+[data-windows-frame] .split-divider::before {
+  position: absolute;
+  content: '';
+  inset: 0 2px;
+  background: var(--terminal-line);
+}
+[data-windows-frame] .split-node[data-direction=vertical] > .split-divider::before { inset: 2px 0; }
+@supports (width: round(down, 10px, 2px)) {
+  [data-windows-frame] .split-node { --step: var(--cell-width, 9px); }
+  [data-windows-frame] .split-node[data-direction=vertical] { --step: var(--cell-height, 19px); }
+  [data-windows-frame] .split-child:first-child {
+    flex-basis: round(down, (100% - var(--step)) * var(--split-ratio), var(--step)) !important;
+  }
+  [data-windows-frame] .split-child:last-child { flex: 1 1 0 !important; }
+  [data-windows-frame] .split-divider { flex-basis: var(--step); }
+  [data-windows-frame] .split-divider::before {
+    inset: 0 auto 0 round(down, (var(--step) - 2px) / 2, 1px);
+    width: 2px;
+  }
+  [data-windows-frame] .split-node[data-direction=vertical] > .split-divider::before {
+    inset: round(down, (var(--step) - 2px) / 2, 1px) 0 auto 0;
+    width: auto;
+    height: 2px;
+  }
+}
+[data-windows-frame] .split-divider:is(:hover, :focus-visible, [data-dragging=true])::before { background: var(--accent); }
+[data-windows-frame] .terminal-pane[data-active=false] .xterm-screen { opacity: .8; }
+[data-windows-frame] [data-zoomed] :is(.split-divider, .split-child:not(:has([data-active=true]))) { display: none; }
+[data-windows-frame] [data-zoomed] .split-child { flex: 1 1 100% !important; }
+
+#win-menu, [data-windows-frame] .settings-panel, [data-windows-frame] .search-panel {
+  position: fixed;
+  z-index: 9;
+  overflow: auto;
+  max-height: calc(100vh - var(--caption) - 4px);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--menu);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 25%);
+  scrollbar-width: thin;
+}
+#win-menu {
+  width: min(296px, 100vw);
+  padding: 5px 4px;
+  user-select: none;
+}
+.win-menu-item {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 34px;
+  align-items: center;
+  padding: 0 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+}
+.win-menu-item::before {
+  content: attr(data-icon);
+  flex: 0 0 29px;
+  font: 14px/1 'Segoe MDL2 Assets';
+  color: var(--muted);
+}
+.win-menu-item[data-separate]::after {
+  content: '';
+  position: absolute;
+  inset: -1px 5px auto;
+  height: 1px;
+  background: var(--line);
+}
+.win-menu-item span { width: 86px; margin-left: auto; color: var(--muted); font-size: 12px; }
+.win-menu-item:is(:hover, :focus-visible) { background: var(--hover); outline: none; }
+[data-windows-frame] .settings-panel { top: calc(var(--caption) + 8px); right: 8px; max-height: calc(100vh - var(--caption) - 16px); }
+[data-windows-frame] .search-panel {
+  top: calc(var(--caption) + 8px);
+  right: 8px;
+  width: min(444px, 100vw - 16px);
+  height: 48px;
+  padding: 7px;
+  gap: 0;
+  overflow: hidden;
+  font-size: 13px;
+}
+[data-windows-frame] .search-panel[data-below] { top: auto; bottom: 8px; }
+[data-windows-frame] .search-panel .popover-icon {
+  position: relative;
+  height: 32px;
+  width: 32px;
+  color: var(--text);
+  font-size: 0;
+}
+[data-windows-frame] .search-panel :is(#search-previous, #search-next)::before { position: absolute; }
+[data-windows-frame] .search-panel .popover-icon:hover { background: var(--hover); }
+[data-windows-frame] .search-panel #search-previous::before { transform: translateY(2px) rotate(225deg); }
+[data-windows-frame] .search-panel .win-match { font: 600 13px/1 'Segoe UI', sans-serif; }
+[data-windows-frame] .search-panel .win-match[aria-pressed=true] { color: var(--accent); }
+[data-windows-frame] .search-panel :is(.popover-input, .popover-hint) {
+  background: color-mix(in srgb, var(--menu), var(--terminal) 50%);
+  height: 32px;
+  border: none;
+  border-bottom: 2px solid var(--accent);
+  outline: none;
+  font-size: 13px;
+}
+[data-windows-frame] #search-input { padding-inline: 10px; border-radius: 4px 0 0 4px; }
+[data-windows-frame] #search-input::-webkit-search-cancel-button { display: none; }
+[data-windows-frame] #search-count {
+  display: grid;
+  max-width: 90px;
+  align-content: center;
+  margin-right: 8px;
+  padding-inline: 8px;
+  border-radius: 0 4px 4px 0;
+  font-size: 12px;
+}
+.win-search-hits, .win-selection-tails { position: absolute; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
+.win-selection-tails span { position: absolute; background: var(--terminal); }
+.win-search-hits { width: 100%; height: 100%; image-rendering: pixelated; }
+[data-windows-frame] .command-composer {
+  position: absolute;
+  z-index: 5;
+  inset: auto 25px 8px 8px;
+  min-height: 0;
+  height: 20px;
+  padding: 0 8px;
+  background: var(--terminal-header);
+  border: 0;
+}
+[data-windows-frame] .command-field { height: 20px; border: 0; border-radius: 0; }
+[data-windows-frame] :is(.command-mark, .command-highlight, #command-input, .command-run, .win-cancel) {
+  font: 15px/20px var(--mono);
+  padding: 0;
+}
+[data-windows-frame] .command-mark { white-space: pre; }
+[data-windows-frame] :is(.command-run, .win-cancel) {
+  border: 0;
+  background: transparent;
+  color: var(--terminal-muted);
+  height: 20px;
+  cursor: pointer;
+}
+[data-windows-frame] :is(.command-run, .win-cancel):hover { color: var(--terminal-accent); background: transparent; }
+[data-windows-frame] .terminal-statusbar {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 4;
+  padding: 6px 10px;
+  background: var(--menu);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+}
+[data-windows-frame] .terminal-statusbar:not(:has(.workspace-notice:not(:empty), .restart:not([hidden]))),
+[data-windows-frame] .terminal-statusbar :is(.terminal-meta,.statusbar-divider),
+[data-windows-frame] .terminal-statusbar:has(.restart[hidden]) .status { display: none; }
+@media (max-width: 600px) {
+  [data-windows-frame] .command-mark, [data-windows-frame] .win-cancel { display: none; }
+  [data-windows-frame] .command-run { font-size: 12px; }
+}

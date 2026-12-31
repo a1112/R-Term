@@ -111,6 +111,21 @@ $binary = (Resolve-Path -LiteralPath (Join-Path $packageRootPath $manifest.artif
 if (-not $binary.StartsWith($packageRootPath + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
   throw "manifest binary escapes package root"
 }
+$desktop = $null
+if ($manifestFiles.Contains("R-Term.exe")) {
+  $desktop = Join-Path $packageRootPath "R-Term.exe"
+  # The PE subsystem determines whether Explorer opens an extra console.
+  $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($desktop))
+  try {
+    $reader.BaseStream.Position = 0x3c
+    $reader.BaseStream.Position = $reader.ReadUInt32()
+    if ($reader.ReadUInt32() -ne 0x4550) { throw "invalid desktop PE signature" }
+    $reader.BaseStream.Position += 20 + 68 # COFF header and optional header up to Subsystem
+    if ($reader.ReadUInt16() -ne 2) { throw "R-Term.exe must use the Windows GUI subsystem" }
+  } finally {
+    $reader.Dispose()
+  }
+}
 $nativeHarness = Join-Path $PSScriptRoot "run-native-window.ps1"
 $pwshCommand = Get-Command pwsh -ErrorAction SilentlyContinue
 $powerShellHost = if ($null -ne $pwshCommand) {
@@ -154,7 +169,11 @@ try {
       if (-not $rejected) { throw "SSH-free package accepted $remoteCommand" }
     }
   }
-  $null = Invoke-BoundedProcess -Phase "packaged native ten-frame E2E" -FilePath "cargo" -ArgumentList @("test", "--locked", "-p", "rterm-app", "--test", "native_window_e2e", "native_window_e2e_presents_ten_frames_from_a_real_pty", "--", "--exact", "--nocapture") -TimeoutSeconds 240
+  foreach ($entryPoint in @($binary, $desktop)) {
+    if (-not $entryPoint) { continue }
+    $env:RTERM_TEST_APP_EXECUTABLE = $entryPoint
+    $null = Invoke-BoundedProcess -Phase "packaged native ten-frame E2E ($entryPoint)" -FilePath "cargo" -ArgumentList @("test", "--locked", "-p", "rterm-app", "--test", "native_window_e2e", "native_window_e2e_presents_ten_frames_from_a_real_pty", "--", "--exact", "--nocapture") -TimeoutSeconds 240
+  }
 } finally {
   $env:RTERM_TEST_APP_EXECUTABLE = $oldExecutable
   $env:RTERM_REQUIRE_OPENSSH = $oldRequireOpenSsh

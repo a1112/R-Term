@@ -35,6 +35,50 @@ and loads it after your shell startup configuration. Existing Zsh syntax
 highlighters take precedence. Set `RTERM_ZSH_SYNTAX_HIGHLIGHT=0` in the
 environment used to launch R-Term to turn off its bundled highlighter.
 
+## Windows native desktop
+
+In the dual-executable Windows package, double-click `R-Term.exe` for the
+native Rust window. Use `rterm.exe` in a shell for CLI output and scripting.
+Both use ConPTY and the same native renderer. The desktop build needs no
+Node.js, Tauri or WebView runtime.
+
+The default window opens with a 120 × 30 terminal, a single title and tab
+strip, and a scroll thumb that appears in the right gutter. At 100% display
+scale the default client area is 1113 × 626 pixels. Changes to font size
+keep the window bounds by default. The first session upgrade recognizes the
+old 828 × 587 default at 100% scale. Custom sizes, explicit rows and columns
+and custom tab layouts keep their existing behavior.
+
+| Action | Default Windows controls |
+| --- | --- |
+| New tab or window | Click **+** or press **Ctrl+Shift+T**. Shift-click **+** for a new window. |
+| Choose shell or action | Open **⌄** next to **+**. Use arrows, Enter and Esc in the menu. |
+| Manage tabs | Drag to reorder. Right-click for rename, duplicate or detach. Middle-click to close. |
+| Split and navigate | **Alt+Shift+Plus** splits right. **Alt+Shift+Minus** splits down. **Alt+Arrow** moves focus between panes. |
+| Zoom or close a pane | **Ctrl+Shift+Z** toggles pane zoom. **Ctrl+Shift+W** closes the active pane or its tab when only one pane remains. |
+| Find | **Ctrl+Shift+F** opens Find. Enter and Shift+Enter step through results. **Ctrl+R** cycles case and regex modes. |
+| Copy and paste | **Ctrl+C** copies a selection. With no selection it still reaches the program. Right-click copies or pastes when the program does not own mouse input. |
+| Font and display | **Ctrl+wheel**, **Ctrl+=**, **Ctrl+-** and **Ctrl+0** adjust or reset text size. **Ctrl+,** opens settings. **F11** or **Alt+Enter** toggles full screen. |
+
+Press **Ctrl+Shift+J** or choose **Edit command** in the dropdown to draft a
+line for the current pane. Edit with the arrow keys, Home, End, Backspace and Delete. Ctrl+V
+and Ctrl+Shift+V paste as a single line. Enter sends the text and a carriage
+return to the pane. Esc or Ctrl+C discards it. The editor sends keystrokes to
+the running program, so use it at a shell prompt to run a command.
+
+To build both entry points on Windows, run these commands from the repository
+root in PowerShell. Cargo uses the same output name for both builds.
+
+```powershell
+cargo build --locked --release -p rterm-app --bin rterm --features windows-desktop
+Copy-Item -LiteralPath target/release/rterm.exe -Destination target/release/R-Term.exe
+cargo build --locked --release -p rterm-app --bin rterm
+```
+
+Pass `-DesktopBinary target/release/R-Term.exe` alongside
+`-Binary target/release/rterm.exe` to `scripts/ci/package-native.ps1` to include
+both builds in the manifest, checksums and ZIP.
+
 ## Optional SSH
 
 ```sh
@@ -95,6 +139,20 @@ npm --prefix tauri run build
 The Web page and Tauri bundle use the R-Term identity and isolated browser
 storage/cookies. Before a Rust workspace-wide check, run
 `npm --prefix web run build`; Tauri embeds `web/dist`.
+The Windows Tauri app uses the same single title strip and default 120 × 30
+grid as the native Windows desktop. The **⌄** menu opens Command Prompt,
+Windows PowerShell, split panes, Find, Edit command and Settings. Right-click
+a tab to rename or duplicate it. Drag to reorder tabs. **Ctrl+Shift+J** opens
+the command editor, **Ctrl+Shift+F** opens Find and **Ctrl+,** opens settings.
+Use **Ctrl+Shift+P** for more actions including the three-pane layout. The
+standalone browser, Linux and macOS retain the session rail.
+
+For a portable copy of the Windows Tauri app keep the generated `web/dist`
+and `licenses` directories next to `rterm-tauri.exe`. The installed package
+includes those resources. Windows requires the WebView2 runtime.
+See the [Windows Tauri performance measurements](docs/performance/2026-12-13-windows-tauri.md)
+for the local ConPTY, WebView2, Find and tab-switch comparisons.
+
 Local programs can also use the [authenticated Terminal WebSocket v1](docs/terminal-websocket-v1.md).
 Use the local assembly and smoke-test scripts to create and check unsigned
 native archives. See the [native packaging guide](docs/release-console.md).
@@ -105,14 +163,15 @@ Use `Cmd+N` on macOS or `Ctrl+Shift+N` on Windows and Linux to open another
 terminal window. Each window keeps its own tabs, splits, and terminal sessions.
 On a normal app quit, R-Term remembers its open windows, tabs and split layouts.
 The saved layout includes the last active window and its selected pane.
-Reopening starts a fresh local PTY in each pane using the current default launch.
+Reopening starts a fresh local PTY in each pane. Windows Tauri tabs remember an
+explicitly selected shell profile, otherwise the current default applies.
 Windows closed individually are removed from the saved session. The desktop app
 fits saved window bounds to the available display area. On Wayland, the compositor
 controls window placement. On macOS, `Cmd+Shift+W` closes the current window.
 
 - **Native `rterm`** uses `Cmd+Backtick` on macOS or `Ctrl+Shift+Backtick` on
   Windows and Linux to switch windows. Use `Alt+Enter` to toggle full screen.
-- **Tauri** provides a Terminal windows button in the toolbar for opening,
+- **Tauri** provides window actions in the Settings panel for opening,
   switching, and entering or exiting full screen. The title bar provides close,
   minimize, and maximize/restore controls. Closing a window ends its own sessions.
   Use `Ctrl+Cmd+F` on macOS or `F11` on Windows and Linux to toggle full screen.

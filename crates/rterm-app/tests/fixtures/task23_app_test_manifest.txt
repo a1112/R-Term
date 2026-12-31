@@ -484,6 +484,12 @@ T23-COMPATIBILITY-2c02c1a29829|crates/rterm-app/src/native_geometry_writer.rs|re
 T23-COMPATIBILITY-b59aaf5f88a5|crates/rterm-app/src/native_geometry_writer.rs|stopping_must_attempt_newer_pending_after_old_inflight_failure|1|rterm-app|native_geometry_writer::tests|compatibility
 T23-COMPATIBILITY-087093de0542|crates/rterm-app/src/native_geometry_writer.rs|actual_native_store_shutdown_flushes_before_drop|1|rterm-app|native_geometry_writer::tests|compatibility
 T23-COMPATIBILITY-b2f469bfa6a2|crates/rterm-app/src/native_geometry_writer.rs|stopping_latest_failure_is_bounded_after_attempting_newer_pending|1|rterm-app|native_geometry_writer::tests|compatibility
+T23-COMPATIBILITY-c4eed1ac789b|crates/rterm-app/src/windows_frame_tests.rs|windows_native_frame_inverts_dpi_grid_and_keeps_custom_settings|1|rterm-app|window::windows_frame_tests|compatibility
+T23-COMPATIBILITY-fe4457809dab|crates/rterm-app/src/windows_frame_tests.rs|windows_native_frame_buttons_menu_and_drag_dispatch_real_actions|1|rterm-app|window::windows_frame_tests|compatibility
+T23-COMPATIBILITY-31d56c9c059d|crates/rterm-app/src/windows_frame_tests.rs|windows_native_frame_gpu_and_cpu_share_the_caption_surface|1|rterm-app|window::windows_frame_tests|compatibility
+T23-COMPATIBILITY-8cc5573c1d20|crates/rterm-app/src/windows_frame_tests.rs|windows_native_frame_clipboard_scroll_and_popup_do_not_steal_pty_input|1|rterm-app|window::windows_frame_tests|compatibility
+T23-COMPATIBILITY-f7c472a50603|crates/rterm-app/src/windows_frame_tests.rs|windows_native_frame_split_zoom_and_stale_tab_close|1|rterm-app|window::windows_frame_tests|compatibility
+T23-COMPATIBILITY-ea4741e4d5f7|crates/rterm-app/src/windows_frame_tests.rs|windows_native_frame_find_tracks_ime_and_avoids_selected_text|1|rterm-app|window::windows_frame_tests|compatibility
 T23-COMPATIBILITY-868be2a79751|crates/rterm-app/src/native_window_geometry.rs|existing_80_by_24_default_is_retained|1|rterm-app|native_window_geometry::tests|compatibility
 T23-PLATFORM-119cdf4d7c42|crates/rterm-app/src/native_window_geometry.rs|valid_saved_large_window_and_edge_position_survive|1|rterm-app|native_window_geometry::tests|platform
 T23-ACCESSIBILITY-796acd173f7f|crates/rterm-app/src/native_window_geometry.rs|small_screen_keeps_controls_accessible_without_overflow|1|rterm-app|native_window_geometry::tests|accessibility
@@ -3041,6 +3047,11 @@ T23-CONFIG-2aa3ed42cdf7|crates/rssh-app/src/window_compat_tests/part14_tests.rs|
 T23-CONFIG-dfe9a3345ee1|crates/rssh-app/src/window_compat_tests/part14_tests.rs|window_app_parses_wezterm_lua_config_ui_key_cap_rendering|1|rssh-app|window::tests|config
 T23-CONFIG-23362d96794c|crates/rssh-app/src/window_compat_tests/part14_tests.rs|window_app_renders_key_assignments_with_configured_ui_key_caps|1|rssh-app|window::tests|config
 T23-INPUT-6d0bf0fd8125|crates/rssh-app/src/window_compat_tests/part14_tests.rs|window_app_delivered_shift_text_reaches_pty_with_ime_enabled|1|rssh-app|window::tests|input
+T23-INPUT-e7160abb7790|crates/rterm-app/src/window_compat_tests/part14_tests.rs|native_command_line_commits_ime_and_win32_keys_once|1|rterm-app|window::tests|input
+T23-INPUT-f48990a7205e|crates/rterm-app/src/window_compat_tests/part14_tests.rs|native_command_line_paste_cancel_and_target_guard|1|rterm-app|window::tests|input
+T23-INPUT-0203ccdfb8cd|crates/rterm-app/src/window_compat_tests/part14_tests.rs|native_command_line_scrolls_at_grapheme_boundaries|1|rterm-app|window::tests|input
+T23-INPUT-0ba0ec61a0ec|crates/rterm-app/src/window_compat_tests/part14_tests.rs|native_command_line_does_not_leak_ime_from_other_editors|1|rterm-app|window::tests|input
+T23-INPUT-5896007c157f|crates/rterm-app/src/window_compat_tests/part14_tests.rs|native_command_line_status_hit_area_matches_painted_columns|1|rterm-app|window::tests|input
 T23-INPUT-a0d48165fc76|crates/rssh-app/src/window_compat_tests/part14_tests.rs|window_app_ime_commits_fullwidth_punctuation_once|1|rssh-app|window::tests|input
 T23-INPUT-6153ef741c42|crates/rssh-app/src/window_compat_tests/part14_tests.rs|window_app_writes_ime_commit_text_when_ime_is_enabled|1|rssh-app|window::tests|input
 T23-INPUT-341b8e3580a4|crates/rssh-app/src/window_compat_tests/part14_tests.rs|window_app_ignores_ime_commit_text_when_ime_is_disabled|1|rssh-app|window::tests|input

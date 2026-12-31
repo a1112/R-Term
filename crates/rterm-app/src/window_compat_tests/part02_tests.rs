@@ -7272,28 +7272,32 @@ $null = Invoke-BoundedProcess -Phase 'Stage 7 native owner child' -FilePath $env
 
         #[cfg(target_os = "windows")]
         fn windows_process_is_alive(process_id: u32, timeout: Duration) -> Result<bool, String> {
-            const SCRIPT: &str = r#"
-$process = Get-Process -Id ([int]$env:RTERM_STAGE7_PROBE_PID) -ErrorAction SilentlyContinue
-if ($null -ne $process) { exit 0 }
-exit 1
-"#;
+            use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
             if timeout.is_zero() {
                 return Err("PID probe deadline already expired".to_owned());
             }
-            let mut command = std::process::Command::new("pwsh.exe");
-            command
-                .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-                .env("RTERM_STAGE7_PROBE_PID", process_id.to_string())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            let output = rterm_test_support::ChildGuard::spawn(command, timeout)
-                .and_then(rterm_test_support::ChildGuard::wait)
-                .map_err(|error| format!("bounded PID probe: {error}"))?;
-            match output.status.code() {
-                Some(0) => Ok(true),
-                Some(1) => Ok(false),
-                status => Err(format!("unexpected PID probe exit: {status:?}")),
+            // Starting a second PowerShell just to poll one PID can consume
+            // the entire cleanup deadline. Query the native process table and
+            // require our own PID in the same snapshot as a positive control.
+            let started = std::time::Instant::now();
+            let caller = Pid::from_u32(std::process::id());
+            let target = Pid::from_u32(process_id);
+            let pids = [caller, target];
+            // sysinfo consumes its refresh flag once per requested PID.
+            let requested = if caller == target { &pids[..1] } else { &pids[..] };
+            let mut system = System::new();
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(requested),
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            if started.elapsed() >= timeout {
+                return Err("PID probe exceeded the cleanup deadline".to_owned());
             }
+            if system.process(caller).is_none() {
+                return Err("native process snapshot did not contain the caller".to_owned());
+            }
+            Ok(system.process(target).is_some())
         }
 
         #[cfg(target_os = "windows")]
@@ -7398,6 +7402,7 @@ $null = Invoke-BoundedProcess -Phase 'Stage 7 outer kill descendant' -FilePath '
             assert!(error.contains("exceeded"), "unexpected outer error: {error}");
 
             let descendant_pid = descendant_pid.expect("numeric descendant PID");
+            assert!(windows_process_is_alive(std::process::id(), Duration::from_secs(1)).unwrap());
             let reaped_deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
                 let remaining = reaped_deadline.saturating_duration_since(std::time::Instant::now());

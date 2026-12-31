@@ -1518,6 +1518,8 @@ struct NativeWindowInteractionState {
     modifiers: ModifiersState,
     left_alt_pressed: bool,
     right_alt_pressed: bool,
+    #[cfg(windows)]
+    windows_frame: WindowsFrame,
     #[cfg(target_os = "macos")]
     desktop_workspace: Option<rterm_native::macos_workspace::Workspace>,
     #[cfg(target_os = "macos")]
@@ -1558,6 +1560,7 @@ struct NativeWindowInteractionState {
     pending_window_positions: HashMap<rterm_core::WindowId, WindowPosition>,
     tab_navigator: Option<WindowTabNavigator>,
     prompt_input_line: Option<WindowPromptInputLine>,
+    prompt_pressed_keys: std::collections::HashSet<PhysicalKey>,
     input_selector: Option<WindowInputSelector>,
     confirmation: Option<WindowConfirmation>,
     deferred_wheel_context: Option<WheelTarget>,

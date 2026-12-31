@@ -811,6 +811,8 @@ impl NativeWindowApp {
     }
 
     fn handle_window_mouse_wheel(&mut self, delta: MouseScrollDelta) -> io::Result<bool> {
+        #[cfg(windows)]
+        if self.windows_wheel(delta) { return Ok(true); }
         if self.pane_inspection_input_barrier_active() {
             return Ok(true);
         }
@@ -906,6 +908,17 @@ impl NativeWindowApp {
             return Ok(false);
         }
 
+        if self.has_windows_frame() && self.modifiers == ModifiersState::CONTROL {
+            let lines = scrollback_lines_from_mouse_delta(delta);
+            if lines != 0 {
+                self.adjust_font_size(if lines > 0 {
+                    WindowFontSizeAction::Increase
+                } else {
+                    WindowFontSizeAction::Decrease
+                });
+            }
+            return Ok(true);
+        }
         if alternate_screen_active {
             return self.handle_alternate_buffer_mouse_wheel_for_target(target, delta);
         }
@@ -2910,6 +2923,8 @@ impl NativeWindowApp {
         reason = "compatibility reducer remains linear to preserve evaluation and precedence order"
     )]
     fn handle_mouse_input(&mut self, state: ElementState, button: MouseButton) -> io::Result<bool> {
+        #[cfg(windows)]
+        if self.windows_chrome_mouse(state, button) { return Ok(true); }
         if self.pane_inspection_input_barrier_active() {
             if self.handle_pending_ui_left_release(state, button) {
                 return Ok(true);
@@ -3057,6 +3072,22 @@ impl NativeWindowApp {
             return Ok(true);
         }
 
+        #[cfg(windows)]
+        if self.windows_frame.enabled && default_mouse_bindings_enabled
+            && button == MouseButton::Right && self.modifiers.is_empty()
+            && mouse_cell.is_some() && !self.higher_level_ui_blocks_pane_surface_mouse()
+            && !self.active_ui.overlay_active()
+        {
+            if state == ElementState::Pressed {
+                if self.selection.is_some() {
+                    if self.copy_selection_to_clipboard() { self.clear_selection(); }
+                } else {
+                    self.handle_window_paste()?;
+                }
+            }
+            return Ok(true);
+        }
+
         if !mode.reporting_enabled() || bypass_mouse_reporting {
             let saved_modifiers = self.modifiers;
             if bypass_mouse_reporting {
@@ -3158,6 +3189,8 @@ impl NativeWindowApp {
         let next_position = self.window_mouse_cell(position);
         let mouse_cell_changed = self.mouse_position != next_position;
         self.mouse_position = next_position;
+        #[cfg(windows)]
+        if self.windows_cursor_moved(position) { return Ok(true); }
         if self.pane_inspection_input_barrier_active() {
             return Ok(true);
         }
@@ -3366,7 +3399,7 @@ impl NativeWindowApp {
         state: ElementState,
         button: MouseButton,
     ) -> bool {
-        if self.has_desktop_workspace() {
+        if self.has_desktop_workspace() || self.has_windows_frame() {
             if button != MouseButton::Left
                 || state != ElementState::Pressed
                 || self.higher_level_ui_blocks_pane_surface_mouse()
@@ -3400,6 +3433,26 @@ impl NativeWindowApp {
         }
         if !self.workspace_chrome_enabled() {
             return false;
+        }
+        if self.prompt_input_line.is_some() {
+            self.mark_ui_left_press_consumed(state, button);
+            return true;
+        }
+        if state == ElementState::Pressed
+            && button == MouseButton::Left
+            && !self.higher_level_ui_blocks_pane_surface_mouse()
+            && !self.active_ui.overlay_active()
+            && let Some((column, row)) = self.workspace_chrome_frame_cell_at_mouse()
+        {
+            let size = self.window_terminal_size_for_layout();
+            if row == self.terminal_frame_row_offset().saturating_add(size.rows)
+                && workspace_chrome::command_columns(size.columns)
+                    .is_some_and(|range| range.contains(&column))
+            {
+                self.mark_ui_left_press_consumed(state, button);
+                self.enter_command_line();
+                return true;
+            }
         }
         if button == MouseButton::Right {
             if state == ElementState::Pressed
@@ -3602,16 +3655,21 @@ impl NativeWindowApp {
             .collect()
     }
 
-    fn workspace_chrome_status_cells(&self) -> Vec<RenderCell> {
-        if !self.workspace_chrome_enabled() || self.tab_bar_at_bottom {
+    fn workspace_chrome_status_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
+        if let Some(strip) = self.prompt_strip() {
+            return strip.cells();
+        }
+        if !self.workspace_chrome_enabled()
+            || self.tab_bar_at_bottom
+            || self.active_ui.search().is_some()
+        {
             return self.search_overlay_cells();
         }
         let size = self.window_terminal_size_for_layout();
         let active_pane_id = self.app_shell.active_pane_id();
-        let (terminal_columns, terminal_rows) = self
-            .pane_render_layout()
+        let (terminal_columns, terminal_rows) = layout
             .panes
-            .into_iter()
+            .iter()
             .find(|rect| rect.pane_id == active_pane_id)
             .map_or((size.columns, size.rows), |rect| (rect.columns, rect.rows));
         let pane = self.app_shell.active_pane();
@@ -3626,7 +3684,7 @@ impl NativeWindowApp {
                 }
             }
         };
-        let mut cells = workspace_chrome::status_cells(
+        workspace_chrome::status_cells(
             self.terminal_frame_row_offset().saturating_add(size.rows),
             size.columns,
             pane_launch_domain_name(pane.launch()),
@@ -3634,14 +3692,20 @@ impl NativeWindowApp {
             terminal_columns,
             terminal_rows,
             renderer,
-        );
-        cells.extend(self.search_overlay_cells());
-        cells
+        )
     }
 }
 
 impl NativeWindowApp {
     fn handle_cursor_left(&mut self) {
+        #[cfg(windows)]
+        if self.windows_frame.hover.take().is_some() || self.windows_frame.scroll_hover
+            || self.windows_frame.find_hover.is_some()
+        {
+            self.windows_frame.find_hover = None;
+            self.windows_frame.scroll_hover = false;
+            self.windows_redraw();
+        }
         self.mouse_pixel_position = None;
         self.mouse_position = None;
         self.set_mouse_cursor_visible(true);
@@ -3823,6 +3887,11 @@ impl NativeWindowApp {
             return false;
         }
 
+        #[cfg(windows)]
+        if self.windows_frame.enabled && self.config_overrides.window_padding.is_none() {
+            let left = self.frame_width.saturating_sub(winbar::px(22, self.window_dpi));
+            return position.x >= f64::from(left) && position.x < f64::from(self.frame_width);
+        }
         let track_left = f64::from(
             placement
                 .x
@@ -3912,7 +3981,7 @@ impl NativeWindowApp {
             && placement.y > 0
             && placement.x.saturating_add(placement.width) < geometry.target_width
             && placement.y.saturating_add(placement.height) < geometry.target_height;
-        let modern_chrome = self.modern_tab_bar_brand && has_outer_margin;
+        let modern_chrome = self.modern_tab_bar_brand && has_outer_margin && !self.has_windows_frame();
         let geometry = if modern_chrome {
             geometry.with_frame_border(DEFAULT_WINDOW_CHROME_BORDER_RGBA)
         } else {
@@ -4057,9 +4126,11 @@ impl NativeWindowApp {
     }
 
     fn tab_bar_is_visible(&self) -> bool {
-        !self.has_desktop_workspace() && self.enable_tab_bar
-            && !(self.hide_tab_bar_if_only_one_tab
-                && self.app_shell.active_workspace().tabs().len() == 1)
+        if self.has_desktop_workspace() || self.has_windows_frame() {
+            return false;
+        }
+        self.enable_tab_bar && (!self.hide_tab_bar_if_only_one_tab
+            || self.app_shell.active_workspace().tabs().len() != 1)
     }
 
     fn window_mouse_cell(&self, position: PhysicalPosition<f64>) -> Option<(u16, u16)> {
@@ -4167,7 +4238,7 @@ impl NativeWindowApp {
                     .with_overlay_cells(self.window_frame_border_cells())
                     .with_overlay_cells(self.tab_bar_cells())
                     .with_overlay_cells(self.workspace_chrome_action_cells())
-                    .with_overlay_cells(self.workspace_chrome_status_cells())
+                    .with_overlay_cells(self.workspace_chrome_status_cells(&layout))
                     .with_overlay_cells(self.tab_navigator_cells())
                     .with_overlay_cells(self.command_palette_cells())
                     .with_overlay_cells(self.input_selector_cells())
@@ -4266,7 +4337,7 @@ impl NativeWindowApp {
             .with_overlay_cells(self.window_frame_border_cells())
             .with_overlay_cells(self.tab_bar_cells())
             .with_overlay_cells(self.workspace_chrome_action_cells())
-            .with_overlay_cells(self.workspace_chrome_status_cells())
+            .with_overlay_cells(self.workspace_chrome_status_cells(&layout))
             .with_overlay_cells(self.tab_navigator_cells())
             .with_overlay_cells(self.command_palette_cells())
             .with_overlay_cells(self.input_selector_cells())
@@ -4639,7 +4710,7 @@ impl NativeWindowApp {
     }
 
     fn pane_close_button_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
-        if self.workspace_chrome_enabled() || self.has_desktop_workspace() {
+        if self.workspace_chrome_enabled() || self.has_desktop_workspace() || self.has_windows_frame() {
             return Vec::new();
         }
         self.pane_close_button_targets(layout)
@@ -4811,6 +4882,7 @@ impl NativeWindowApp {
         layout: &PaneRenderLayout,
     ) -> Vec<(rterm_core::PaneId, u16, u16)> {
         if self.has_desktop_workspace()
+            || self.has_windows_frame()
             || layout.panes.len() <= 1
             || self.higher_level_ui_blocks_pane_surface_mouse()
         {
@@ -4867,6 +4939,9 @@ impl NativeWindowApp {
     }
 
     fn pane_separator_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
+        if self.has_windows_frame() {
+            return Vec::new();
+        }
         let active_pane = self.app_shell.active_pane_id();
         let compact_default = (self.workspace_chrome_enabled() || self.has_desktop_workspace())
             && self.config_overrides.split_color.is_none();
@@ -4915,6 +4990,13 @@ impl NativeWindowApp {
     }
 
     fn ime_preedit_cells(&self, layout: &PaneRenderLayout) -> Vec<RenderCell> {
+        #[cfg(windows)]
+        if self.windows_find_layout().is_some() {
+            return Vec::new();
+        }
+        if self.higher_level_ui_suppresses_pane_overlay() {
+            return Vec::new();
+        }
         if !self.use_ime || self.ime_preedit_rendering != NativeImePreeditRendering::Builtin {
             return Vec::new();
         }
@@ -6931,7 +7013,7 @@ impl NativeWindowApp {
             0
         };
         let label_width = if render_width > 0 {
-            render_width.saturating_mul(self.tab_bar_integrated_title_buttons().len() as u16)
+            render_width.saturating_mul(u16::try_from(self.tab_bar_integrated_title_buttons().len()).ok()?)
         } else {
             u16::try_from(self.integrated_title_buttons_tab_bar_width()).ok()?
         };
@@ -7093,7 +7175,7 @@ impl NativeWindowApp {
             .saturating_sub(right_button_width)
             .saturating_sub(right_status_width)
             .saturating_sub(if self.workspace_chrome_enabled() {
-                workspace_chrome::ACTION_RESERVE_COLUMNS
+                workspace_chrome::action_reserve_columns(columns)
             } else {
                 0
             });

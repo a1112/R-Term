@@ -342,14 +342,33 @@ test('desktop window actions use the current window and other views retain their
   await installLoopbackOnlyNetworkPolicy(page);
   await page.goto(bootstrapUrl);
   await expect(page.locator('#connection-status')).toHaveText('Connected');
-  const settings = page.locator('#settings-toggle');
-  await settings.click();
+  await page.setViewportSize({ width: 1113, height: 626 });
+  const menu = page.getByRole('button', { name: 'Terminal menu' });
+  const openSettings = async () => {
+    await menu.click();
+    await page.getByRole('menuitem', { name: 'Settings' }).click();
+  };
+  await expect(page.locator('.session-rail')).toBeHidden();
+  await expect(page.locator('#command-form')).toBeHidden();
+  await expect(page.locator('.terminal-statusbar')).toBeHidden();
+  await expect(page.locator('.terminal-header')).toHaveCSS('height', '40px');
+  await expect(page.getByRole('tablist')).toHaveAttribute('aria-orientation', 'horizontal');
+  await expect(page.getByRole('tab')).toHaveCSS('width', '240px');
+  await expect(page.getByRole('button', { name: 'Minimize window' })).toHaveCSS('width', '46px');
+  await page.keyboard.press('Control+Shift+J');
+  await expect(page.locator('#command-input')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#command-form')).toBeHidden();
+  await page.keyboard.press('Control+Shift+F');
+  await expect(page.locator('#search-input')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await openSettings();
   await expect(page.locator('#desktop-controls')).toBeVisible();
   await expect(page.getByRole('button', { name: 'R-Term (current)' })).toHaveAttribute('aria-current', 'true');
   await page.keyboard.press('Escape');
   await expect(page.locator('#settings-popover')).toBeHidden();
-  await expect(settings).toBeFocused();
-  await settings.click();
+  await expect(page.getByRole('textbox', { name: 'Terminal input' })).toBeFocused();
+  await openSettings();
   await page.getByRole('button', { name: 'New window' }).click();
   await expect.poll(() => calls.filter(({ command }) => command === 'create_terminal_window').length).toBe(1);
 
@@ -358,15 +377,17 @@ test('desktop window actions use the current window and other views retain their
   await secondary.goto(page.url());
   await expect(secondary.locator('#connection-status')).toHaveText('Connected');
 
-  await settings.click();
+  await openSettings();
   await page.getByRole('button', { name: 'R-Term — Window 2' }).click();
   await expect.poll(() => calls).toContainEqual({ command: 'focus_terminal_window', args: { label: 'terminal-2' } });
-  await settings.click();
+  await openSettings();
   await page.getByRole('button', { name: 'Enter full screen' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-window-expanded', '');
-  await settings.click();
+  await expect(page.locator('.terminal-header')).toBeHidden();
+  await page.keyboard.press('Control+Comma');
   await page.locator('#desktop-controls').getByRole('button', { name: 'Exit full screen' }).click();
   await expect(page.locator('html')).not.toHaveAttribute('data-window-expanded');
+  await expect(page.locator('.terminal-header')).toBeVisible();
   await page.getByRole('button', { name: 'Maximize window' }).click();
   await page.getByRole('button', { name: 'Restore window' }).click();
   await expect(page.locator('html')).not.toHaveAttribute('data-window-expanded');

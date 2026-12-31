@@ -129,6 +129,9 @@ impl SavedWindow {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct WindowSession {
     version: u8,
+    #[cfg(windows)]
+    #[serde(default)]
+    integrated_tabs: bool,
     last_geometry: Option<WindowPlacement>,
     windows: BTreeMap<u64, SavedWindow>,
     #[serde(default)]
@@ -150,10 +153,31 @@ impl WindowSession {
             .filter(|session| session.version == SESSION_VERSION)
             .unwrap_or_else(|| Self {
                 version: SESSION_VERSION,
+                #[cfg(windows)]
+                integrated_tabs: false,
                 last_geometry: serde_json::from_slice(bytes).ok(),
                 windows: BTreeMap::new(),
                 focused_window: None,
             });
+        #[cfg(windows)]
+        if !session.integrated_tabs {
+            // Migrate just the original default once, including the fallback
+            // used when the saved monitor is disconnected.
+            session.integrated_tabs = true;
+            let windows = session
+                .windows
+                .values_mut()
+                .filter_map(|w| w.geometry.as_mut());
+            for placement in session.last_geometry.iter_mut().chain(windows) {
+                for frame in
+                    std::iter::once(&mut placement.preferred).chain(&mut placement.fallback)
+                {
+                    if (frame.width, frame.height) == (1200., 760.) {
+                        (frame.width, frame.height) = (1113., 626.);
+                    }
+                }
+            }
+        }
         // The configured Tauri window is always called main. If the prior main
         // was closed, promote the first surviving window and keep its layout.
         let previous_focus = session.focused_window.take();
@@ -420,7 +444,7 @@ fn save_session(session: &WindowSession, path: &Path) {
 
 enum GeometryEvent {
     Save(BTreeSet<u64>),
-    Close(u64, SavedWindow),
+    Close(u64, Box<SavedWindow>),
     #[cfg(target_os = "macos")]
     Quit,
 }
@@ -429,7 +453,7 @@ struct PendingGeometry {
     session: WindowSession,
     changed: BTreeSet<u64>,
     save_after: Option<Instant>,
-    close: VecDeque<(u64, SavedWindow)>,
+    close: VecDeque<(u64, Box<SavedWindow>)>,
     #[cfg(target_os = "macos")]
     quit: bool,
 }
@@ -578,7 +602,7 @@ impl GeometryManager {
                                     .pending()
                                     .session
                                     .windows
-                                    .insert(number, saved_window);
+                                    .insert(number, *saved_window);
                                 worker.save(&path);
                             }
                         }
@@ -721,7 +745,7 @@ impl GeometryManager {
                 pending.session.focused_window = None;
             }
             pending.changed.remove(&number);
-            pending.close.push_back((number, window));
+            pending.close.push_back((number, Box::new(window)));
             self.queue.ready.notify_one();
         }
     }
@@ -754,6 +778,35 @@ mod tests {
             width: 900.0,
             height: 600.0,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_size_migrates_once_and_preserves_custom_bounds() {
+        let mut old = saved();
+        (old.width, old.height) = (1200., 760.);
+        let data = json!({ "version": 1, "windows": { "1": {
+            "geometry": WindowPlacement { preferred: old.clone(), fallback: Some(saved()) }
+        }}});
+        let mut session = WindowSession::decode(&to_vec(&data).unwrap());
+        let placement = session
+            .windows
+            .get_mut(&1)
+            .unwrap()
+            .geometry
+            .as_mut()
+            .unwrap();
+        assert_eq!(
+            (placement.preferred.width, placement.preferred.height),
+            (1113., 626.)
+        );
+        assert_eq!(placement.fallback, Some(saved()));
+        placement.preferred = old.clone();
+        let restored = WindowSession::decode(&to_vec(&session).unwrap());
+        assert_eq!(
+            restored.windows[&1].geometry.as_ref().unwrap().preferred,
+            old
+        );
     }
 
     #[test]

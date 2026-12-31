@@ -861,6 +861,9 @@ struct WindowPromptInputLine {
     description: String,
     prompt: String,
     input: String,
+    // UTF-8 byte offset at a grapheme boundary.
+    caret: usize,
+    command_target: Option<rterm_core::PaneId>,
     action: Option<WindowPromptInputLineAction>,
 }
 
@@ -875,10 +878,13 @@ enum WindowPromptInputLineAction {
 
 impl WindowPromptInputLine {
     fn from_options(options: WindowPromptInputLineOptions) -> Self {
+        let input = options.initial_value.unwrap_or_default();
         Self {
             description: options.description,
             prompt: options.prompt.unwrap_or_else(|| "> ".to_owned()),
-            input: options.initial_value.unwrap_or_default(),
+            caret: input.len(),
+            input,
+            command_target: None,
             action: options.action,
         }
     }
@@ -4776,7 +4782,7 @@ fn pane_overlay_viewport_selection(
 
 fn pane_inactive_search_selections(terminal: &Terminal, ui: &PaneUiState) -> Vec<WindowSelection> {
     let size = terminal.grid().size();
-    if !pane_copy_overlay_rendering(ui) || size.rows == 0 || size.columns == 0 {
+    if size.rows == 0 || size.columns == 0 {
         return Vec::new();
     }
     let Some(search) = ui.retained_search() else {
@@ -4912,7 +4918,9 @@ fn pane_presentation_snapshot(
         snapshot = quick_select_remove_styling_snapshot(snapshot);
     }
 
-    let inactive_search_selections = if suppress_pane_overlay {
+    let highlight_all = pane_copy_overlay_rendering(ui)
+        || (ui.search().is_some() && palette.copy_mode_inactive_highlight_bg.is_some());
+    let inactive_search_selections = if suppress_pane_overlay || !highlight_all {
         Vec::new()
     } else {
         pane_inactive_search_selections(terminal, ui)
@@ -4979,6 +4987,34 @@ fn pane_presentation_snapshot(
         } else {
             palette.selection_bg
         };
+        // Sparse snapshots omit ordinary spaces. Restore only the selected
+        // gaps, so a highlight is continuous without painting every trailing
+        // blank to the right margin or covering wide-glyph continuations.
+        if ui.ordinary_selection.is_some() {
+            let mut spaces = Vec::new();
+            let blank = RenderCell::new(0, 0, " ");
+            for row in snapshot.rows() {
+                let mut start = 0;
+                let mut gap = |from, to| {
+                    for column in from..to {
+                        if selection.contains(row.row(), column, size) {
+                            let mut cell = blank.clone();
+                            cell.row = row.row();
+                            cell.column = column;
+                            spaces.push(cell);
+                        }
+                    }
+                };
+                for cell in row.cells() {
+                    gap(start, cell.column);
+                    start = start.max(cell.column.saturating_add(u16::from(cell.columns.max(1))));
+                }
+                if selection.rectangular {
+                    gap(start, size.columns);
+                }
+            }
+            snapshot = snapshot.with_overlay_cells(spaces);
+        }
         snapshot = snapshot.with_selection_colors_overlay(
             |row, column| selection.contains(row, column, size),
             foreground,

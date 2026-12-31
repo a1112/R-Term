@@ -34,6 +34,17 @@ async function preparePane(
   pane: import('@playwright/test').Locator,
   index: number,
 ): Promise<void> {
+  if (process.platform === 'win32') {
+    // Construct the marker in cmd so it appears in the output only, not in
+    // the command echoed by ConPTY. The POSIX fixture uses two printf calls.
+    await typeIntoPane(page, pane, 'prompt rterm$G$S');
+    await typeIntoPane(page, pane, 'cls');
+    await typeIntoPane(page, pane, 'set marker=prod-pane-');
+    await typeIntoPane(page, pane, 'mode con');
+    await typeIntoPane(page, pane, 'git rev-parse --short HEAD');
+    await typeIntoPane(page, pane, `echo %marker%${index + 1} pwd=%CD%`);
+    return;
+  }
   await typeIntoPane(page, pane, "export PROMPT='rterm%# '; export PS1='rterm%# '");
   await typeIntoPane(page, pane, 'clear');
   await typeIntoPane(page, pane, `printf 'prod-pane-'; printf '${index + 1} pwd='; pwd`);
@@ -92,8 +103,10 @@ test('production desktop workspace renders a real three-pane PTY layout', async 
   expect(await page.evaluate(() => typeof (window as Window & { __RTERM_FUNCTIONAL_SNAPSHOT__?: unknown }).__RTERM_FUNCTIONAL_SNAPSHOT__)).toBe(
     'undefined',
   );
-  await expect(page.locator('.session-tab-label')).toHaveText('Local terminal');
-  await expect(page.locator('#active-session-title')).toHaveText('Local terminal');
+  // On Windows the shell announces its executable via OSC 0 on startup.
+  const initialTitle = process.platform === 'win32' ? /^(?:.*[\\/])?cmd\.exe$/i : 'Local terminal';
+  await expect(page.locator('.session-tab-label')).toHaveText(initialTitle);
+  await expect(page.locator('#active-session-title')).toHaveText(initialTitle);
   await expect(page.locator('#active-session-shell')).toHaveText(/\S+\s+·\s+\S+/);
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   const workspace = page.locator('.workspace-view:not([hidden])');

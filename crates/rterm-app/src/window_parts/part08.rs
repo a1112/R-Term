@@ -598,6 +598,8 @@ impl NativeWindowApp {
                 reader_thread: None,
                 writer_thread: None,
                 interaction_state: NativeWindowInteractionState {
+                    #[cfg(windows)]
+                    windows_frame: WindowsFrame::default(),
                     #[cfg(target_os = "macos")]
                     desktop_workspace: None,
                     #[cfg(target_os = "macos")]
@@ -643,6 +645,7 @@ impl NativeWindowApp {
                 pending_window_positions: HashMap::new(),
                 tab_navigator: None,
                 prompt_input_line: None,
+                prompt_pressed_keys: std::collections::HashSet::new(),
                 input_selector: None,
                 confirmation: None,
                 deferred_wheel_context: None,
@@ -1222,138 +1225,6 @@ impl NativeWindowApp {
         }
     }
 
-    fn adjust_font_size(&mut self, action: WindowFontSizeAction) {
-        let terminal_size = self.window_terminal_size_for_layout();
-        let window_size = PhysicalSize::new(self.window_frame.width, self.window_frame.height);
-        match action {
-            WindowFontSizeAction::Decrease => {
-                self.font_size_scale /= FONT_SIZE_STEP;
-            }
-            WindowFontSizeAction::Increase => {
-                self.font_size_scale *= FONT_SIZE_STEP;
-            }
-            WindowFontSizeAction::Reset => {
-                self.font_size_scale = DEFAULT_FONT_SIZE_SCALE;
-            }
-        }
-        self.apply_window_resize_increments();
-        let requested_size = if self.adjust_window_size_when_changing_font_size {
-            self.frame_size_for_terminal_size(terminal_size)
-        } else {
-            window_size
-        };
-        let frame_size = if self.adjust_window_size_when_changing_font_size {
-            self.window
-                .as_ref()
-                .and_then(|window| window.request_inner_size(requested_size))
-                .unwrap_or(requested_size)
-        } else {
-            requested_size
-        };
-        if let Err(error) = self.handle_window_resize(frame_size) {
-            eprintln!("font size resize failed: {error}");
-        }
-    }
-
-    fn reset_font_and_window_size(&mut self) {
-        self.font_size_scale = DEFAULT_FONT_SIZE_SCALE;
-        self.apply_window_resize_increments();
-        let requested_size = self.initial_frame_size();
-        let frame_size = self
-            .window
-            .as_ref()
-            .and_then(|window| window.request_inner_size(requested_size))
-            .unwrap_or(requested_size);
-        if let Err(error) = self.handle_window_resize(frame_size) {
-            eprintln!("reset font and window size failed: {error}");
-        }
-    }
-
-    fn initial_frame_size(&self) -> PhysicalSize<u32> {
-        self.frame_size_for_terminal_size(TerminalSize::new(self.initial_cols, self.initial_rows))
-    }
-
-    fn frame_size_for_terminal_size(&self, terminal_size: TerminalSize) -> PhysicalSize<u32> {
-        let terminal_width = u32::from(terminal_size.columns) * self.cell_width();
-        let terminal_height = u32::from(terminal_size.rows) * self.cell_height();
-        let padding = window_padding_pixels_for_terminal_size(
-            self.window_padding,
-            terminal_width,
-            terminal_height,
-            self.cell_width(),
-            self.cell_height(),
-            self.window_dpi,
-        );
-        let base = PhysicalSize::new(
-            terminal_width.saturating_add(padding.horizontal()),
-            u32::from(terminal_size.rows.saturating_add(TAB_BAR_ROWS).saturating_add(self.workspace_chrome_frame_rows()))
-                .saturating_mul(self.cell_height())
-                .saturating_add(padding.vertical()),
-        );
-        #[cfg(target_os = "macos")]
-        if let Some(window) = &self.window && self.has_desktop_workspace() {
-            return self.frame_including_desktop_workspace(base, window.scale_factor(), TAB_BAR_ROWS);
-        }
-        base
-    }
-
-    fn window_resize_increment_cell_size(&self) -> PhysicalSize<u32> {
-        PhysicalSize::new(self.cell_width().max(1), self.cell_height().max(1))
-    }
-
-    fn window_resize_increments(&self) -> Option<PhysicalSize<u32>> {
-        (self.use_resize_increments && native_window_resize_increments_supported())
-            .then(|| self.window_resize_increment_cell_size())
-    }
-
-    fn apply_window_resize_increments(&self) {
-        if let Some(window) = &self.window {
-            window.set_resize_increments(self.window_resize_increments());
-        }
-    }
-
-    fn cell_width(&self) -> u32 {
-        let dpi_scale = if self.modern_tab_bar_brand {
-            self.window_dpi_scale()
-        } else {
-            1.0
-        };
-        scaled_cell_dimension(
-            if self.modern_tab_bar_brand {
-                MODERN_CELL_WIDTH
-            } else {
-                CELL_WIDTH
-            },
-            dpi_scale
-                * self.font_size_scale_against_default()
-                * self.font_size_scale
-                * self.cell_width.as_f64(),
-        )
-    }
-
-    fn cell_height(&self) -> u32 {
-        let dpi_scale = if self.modern_tab_bar_brand {
-            self.window_dpi_scale()
-        } else {
-            1.0
-        };
-        scaled_cell_dimension(
-            if self.modern_tab_bar_brand {
-                MODERN_CELL_HEIGHT
-            } else {
-                CELL_HEIGHT
-            },
-            dpi_scale
-                * self.font_size_scale_against_default()
-                * self.font_size_scale
-                * self.line_height.as_f64(),
-        )
-    }
-
-    fn window_dpi_scale(&self) -> f64 {
-        f64::from(self.window_dpi.max(1)) / f64::from(DEFAULT_WINDOW_DPI)
-    }
-
     fn gpu_dpi_scale(&self) -> f32 {
         let font_scale = if self.modern_tab_bar_brand {
             self.font_size_scale_against_default() * self.font_size_scale
@@ -1679,6 +1550,13 @@ impl NativeWindowApp {
             self.save_native_window_geometry();
         }
         self.full_screen = !self.full_screen;
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            self.windows_frame.menu = None;
+            self.windows_frame.hover = None;
+            self.sync_windows_snap();
+            self.windows_redraw();
+        }
         if let Some(window) = &self.window {
             apply_native_fullscreen(
                 window,
@@ -2283,6 +2161,9 @@ impl NativeWindowApp {
             self.writer = None;
             self.reader_thread = None;
             self.writer_thread = None;
+            // The replacement runtime starts empty. A partial first update
+            // must not retain untouched rows belonging to the preceding tab.
+            self.refresh_snapshot();
             return;
         }
 
@@ -2290,6 +2171,7 @@ impl NativeWindowApp {
             Ok(runtime) => self.install_active_runtime(runtime),
             Err(error) => {
                 eprintln!("PTY spawn error while syncing pane runtime: {error}");
+                self.refresh_snapshot();
                 self.session = None;
                 self.session_process_id = None;
                 self.session_tty_name = None;
@@ -4696,6 +4578,10 @@ impl NativeWindowApp {
     }
 
     fn prompt_input_line_status(prompt_input_line: &WindowPromptInputLine) -> String {
+        // Keep draft commands out of window titles and task switchers.
+        if prompt_input_line.command_target.is_some() {
+            return "Command".to_owned();
+        }
         if prompt_input_line.description.is_empty() {
             return format!("{}{}", prompt_input_line.prompt, prompt_input_line.input);
         }
@@ -5804,6 +5690,7 @@ impl NativeWindowApp {
 
     fn enter_prompt_input_line_mode(&mut self, options: WindowPromptInputLineOptions) {
         self.cancel_pane_inspection();
+        self.ime_preedit = None;
         self.deferred_wheel_context = None;
         self.command_palette = None;
         self.pane_select = None;
@@ -5818,12 +5705,27 @@ impl NativeWindowApp {
     }
 
     fn exit_prompt_input_line_mode(&mut self) {
+        self.ime_preedit = None;
         self.prompt_input_line = None;
         self.deferred_wheel_context = None;
         self.restore_active_pane_presentation_after_higher_level_ui();
     }
 
     fn submit_prompt_input_line(&mut self, line: Option<String>) {
+        if let Some(pane) = self.prompt_input_line.as_ref().and_then(|p| p.command_target) {
+            self.exit_prompt_input_line_mode();
+            // A pane may have exited or changed while the editor was open.
+            // Never deliver its draft to a different shell or a Lua callback.
+            if self.app_shell.active_pane_id() == pane
+                && let Some(mut command) = line.filter(|line| !line.trim().is_empty())
+            {
+                command.push('\r');
+                if let Err(error) = self.write_pty_bytes(command.as_bytes()) {
+                    eprintln!("Command input: {error}");
+                }
+            }
+            return;
+        }
         let target = self.deferred_wheel_context;
         let pane_id =
             target.map_or_else(|| self.app_shell.active_pane_id(), |target| target.pane_id);
@@ -5878,6 +5780,26 @@ impl NativeWindowApp {
         if self.prompt_input_line.is_none() {
             return false;
         }
+        // The IME owns candidate selection. A forwarded Enter during preedit
+        // must never submit the unfinished command to the shell.
+        if self.ime_preedit.is_some() {
+            return true;
+        }
+
+        if let Some(source) = window_paste_source_for_shortcut(key, modifiers).or_else(|| {
+            (modifiers == ModifiersState::CONTROL
+                && matches!(key.as_ref(), Key::Character(text) if text.eq_ignore_ascii_case("v")))
+                .then_some(WindowPasteSource::Clipboard)
+        }) {
+            let text = match source {
+                WindowPasteSource::Clipboard => self.read_clipboard_text(),
+                WindowPasteSource::PrimarySelection => self.read_primary_selection_text(),
+            };
+            if let Some(text) = text {
+                self.insert_prompt_text(&text);
+            }
+            return true;
+        }
 
         match key.as_ref() {
             Key::Named(NamedKey::Escape) => {
@@ -5901,11 +5823,15 @@ impl NativeWindowApp {
                 self.submit_prompt_input_line(Some(line));
                 true
             }
-            Key::Named(NamedKey::Backspace) if modifiers.is_empty() => {
+            Key::Named(NamedKey::Space) if !modifiers.control_key() && !modifiers.alt_key() => {
+                self.insert_prompt_text(" ");
+                true
+            }
+            Key::Named(key) if modifiers.is_empty() => {
                 if let Some(prompt) = self.prompt_input_line.as_mut() {
-                    prompt.input.pop();
+                    prompt.edit(key);
                 }
-                self.apply_window_title();
+                self.refresh_prompt_input();
                 true
             }
             Key::Character(text)
@@ -5915,15 +5841,13 @@ impl NativeWindowApp {
             {
                 if let Some(prompt) = self.prompt_input_line.as_mut() {
                     prompt.input.clear();
+                    prompt.caret = 0;
                 }
-                self.apply_window_title();
+                self.refresh_prompt_input();
                 true
             }
             Key::Character(text) if !modifiers.control_key() && !modifiers.alt_key() => {
-                if let Some(prompt) = self.prompt_input_line.as_mut() {
-                    prompt.input.push_str(text);
-                }
-                self.apply_window_title();
+                self.insert_prompt_text(text);
                 true
             }
             _ => true,
@@ -7022,6 +6946,12 @@ impl NativeWindowApp {
             return false;
         }
 
+        #[cfg(windows)]
+        if self.windows_frame.enabled {
+            self.windows_close_pane_or_tab();
+            self.prompt_pressed_keys.insert(physical_key);
+            return true;
+        }
         self.request_close_confirmation_or_close(WindowCloseTarget::Tab(
             self.app_shell.active_tab_id(),
         ));
@@ -7521,6 +7451,8 @@ impl NativeWindowApp {
         self.renderer.set_window_dpi(window_dpi);
         self.apply_window_resize_increments();
         if dpi_changed && let Some(window) = self.window.as_ref() {
+            #[cfg(windows)]
+            self.sync_windows_snap();
             let requested_size = self.frame_size_for_terminal_size(terminal_size);
             if window.inner_size() != requested_size {
                 let _ = window.request_inner_size(requested_size);
@@ -7553,7 +7485,7 @@ impl NativeWindowApp {
         self.refresh_renderer_animation_clock();
         self.update_ime_cursor_area();
         self.sync_cursor_opacity_for_overlay();
-        let scrollbar = self.scrollback_scrollbar();
+        let scrollbar = self.grid_scrollbar();
         let surface_geometry = self.render_geometry();
         let placement = self.frame_content_placement();
         let geometry = self.frame_render_geometry(surface_geometry, placement);
@@ -7606,6 +7538,14 @@ impl NativeWindowApp {
         let graph =
             self.renderer
                 .prepare_gpu_frame(&snapshot, geometry, scrollbar, damage_row_offset);
+        #[cfg(windows)]
+        let graph = {
+            let mut graph = graph;
+            for (surface, x, y) in self.windows_surfaces() {
+                graph.push_window_surface(&surface, x, y);
+            }
+            graph
+        };
         let gpu_dpi_scale = self.gpu_dpi_scale();
 
         #[cfg(feature = "native-frame-trace")]
@@ -7715,11 +7655,6 @@ impl NativeWindowApp {
         geometry: RenderGeometry,
         placement: NativeFrameContentPlacement,
     ) {
-        if self.bootstrap_surface.is_none() {
-            eprintln!("CPU renderer has no bootstrap surface");
-            event_loop.exit();
-            return;
-        }
         let Some(frame_len) = usize::try_from(geometry.target_width)
             .ok()
             .and_then(|width| {
@@ -7755,6 +7690,8 @@ impl NativeWindowApp {
         );
         self.pending_frame_damage = pending_frame_damage;
         self.frame_needs_full_repaint = frame_needs_full_repaint;
+        #[cfg(windows)]
+        self.paint_windows_frame(&mut bootstrap_frame, geometry.target_width);
         self.bootstrap_frame = bootstrap_frame;
         self.metrics.record_terminal_linkage_snapshot(snapshot);
         let Some(surface) = self.bootstrap_surface.as_mut() else {
@@ -7831,21 +7768,20 @@ impl NativeWindowApp {
         let Some(window) = self.window.as_ref() else {
             return;
         };
-        let layout = self.pane_render_layout();
-        let active_pane = self.app_shell.active_pane_id();
-        let Some(rect) = layout
-            .panes
-            .iter()
-            .find(|rect| rect.pane_id == active_pane)
-            .copied()
-        else {
-            return;
-        };
-        if rect.rows == 0 || rect.columns == 0 {
+        #[cfg(windows)]
+        if let Some(layout) = self.windows_find_layout() {
+            let rect = layout.rect;
+            let x = self.windows_frame.find_surface.as_ref().map_or(layout.pad * 2, |(_, _, x)| *x);
+            let key = (rect.x+x, rect.y+layout.pad, 1, rect.h.saturating_sub(2*layout.pad));
+            if self.last_ime_cursor_area.get() != Some(key) {
+                window.set_ime_cursor_area(PhysicalPosition::new(key.0, key.1), PhysicalSize::new(key.2,key.3));
+                self.last_ime_cursor_area.set(Some(key));
+            }
             return;
         }
-
-        let (cursor_row, cursor_column) = self.runtime.terminal().cursor();
+        let Some((rect, cursor_row, cursor_column)) = self.ime_cursor_target() else {
+            return;
+        };
         let Some((position, size)) = Self::ime_cursor_area_pixels(
             self.frame_content_pixel_left(),
             self.frame_content_pixel_top(),
@@ -7863,6 +7799,28 @@ impl NativeWindowApp {
         }
         window.set_ime_cursor_area(position, size);
         self.last_ime_cursor_area.set(Some(key));
+    }
+
+    fn ime_cursor_target(&self) -> Option<(PaneRenderRect, u16, u16)> {
+        let active_pane = self.app_shell.active_pane_id();
+        if let Some(strip) = self.prompt_strip() {
+            let rect = PaneRenderRect {
+                pane_id: active_pane,
+                row: strip.row,
+                column: 0,
+                rows: 1,
+                columns: strip.columns,
+            };
+            return Some((rect, 0, strip.caret));
+        }
+        let layout = self.pane_render_layout();
+        let rect = layout
+            .panes
+            .iter()
+            .find(|rect| rect.pane_id == active_pane)
+            .copied()?;
+        let (cursor_row, cursor_column) = self.runtime.terminal().cursor();
+        Some((rect, cursor_row, cursor_column))
     }
 
     fn ime_cursor_area_pixels(
@@ -7895,7 +7853,7 @@ impl NativeWindowApp {
     fn render_framebuffer(&mut self, frame: &mut [u8]) -> FrameRenderMode {
         self.refresh_renderer_animation_clock();
         self.sync_cursor_opacity_for_overlay();
-        let scrollbar = self.scrollback_scrollbar();
+        let scrollbar = self.grid_scrollbar();
         let placement = self.frame_content_placement();
         let geometry = self.frame_render_geometry(self.render_geometry(), placement);
         let mut pending_frame_damage = std::mem::take(&mut self.pending_frame_damage);

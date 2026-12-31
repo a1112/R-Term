@@ -42,7 +42,7 @@ impl Cell {
         let mut cell = Self::default();
         // A standalone public cell cannot carry the continuation slots needed
         // for a wider span. Terminal writes construct real spans internally.
-        cell.set_text(ch.to_string(), 1);
+        cell.set_text(SmolStr::new(ch.encode_utf8(&mut [0; 4])), 1);
         cell
     }
 

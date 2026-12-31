@@ -352,8 +352,16 @@ impl GlyphonState {
     ) -> Result<Self, GpuLayerError> {
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
+        // Terminal colors are already sRGB bytes. On the preferred Unorm
+        // swapchain there is no sRGB output conversion to undo linearization.
+        // Using Accurate there makes a dim 102 grey come out near 34.
+        let mode = if format.is_srgb() {
+            glyphon::ColorMode::Accurate
+        } else {
+            glyphon::ColorMode::Web
+        };
         let mut atlas =
-            TextAtlas::with_max_bytes(device, queue, &cache, format, budget_bytes).ok_or_else(
+            TextAtlas::with_color_mode_and_max_bytes(device, queue, &cache, format, mode, budget_bytes).ok_or_else(
                 || {
                     GpuLayerError::message(format!(
                         "glyph atlas budget of {budget_bytes} bytes cannot hold the initial mask and color textures"
@@ -876,11 +884,6 @@ impl GpuText {
         Ok(report)
     }
 
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::too_many_lines,
-        reason = "one row preparation pass keeps shaping, raster identity, clipping, and cursor redraw ordering explicit"
-    )]
     fn try_prepare_block_row(
         &mut self,
         snapshot: &TerminalRenderSnapshot,
@@ -905,6 +908,11 @@ impl GpuText {
         true
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        reason = "one row preparation pass keeps shaping, raster identity, clipping, and cursor redraw ordering explicit"
+    )]
     fn prepare_rows(
         &mut self,
         snapshot: &TerminalRenderSnapshot,

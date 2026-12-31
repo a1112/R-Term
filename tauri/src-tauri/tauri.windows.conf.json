@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "R-Term",
+        "width": 1113,
+        "height": 626,
+        "minWidth": 360,
+        "minHeight": 160,
+        "resizable": true,
+        "decorations": false,
+        "shadow": true,
+        "backgroundColor": "#0c0c0c"
+      }
+    ]
+  }
+}

@@ -731,6 +731,36 @@ mod tests {
         let _ = session.terminate(Duration::from_secs(2));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_waiter_owns_the_child_but_not_resize_or_interrupt() {
+        let _guard = CAPTURE_REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let command = PtyCommand::new("cmd.exe").with_args(["/D", "/Q"]);
+        let mut session = PtySession::spawn(&command, PtySize::try_new(80, 24).unwrap()).unwrap();
+        let mut reader = session.take_reader().unwrap();
+        let (drained, drain) = mpsc::channel();
+        let io = thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            let _ = drained.send(());
+        });
+        let wait = session.take_exit_waiter().unwrap();
+        assert!(session.take_exit_waiter().is_err());
+        assert!(session.try_wait().is_err());
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || tx.send(wait()).unwrap());
+        session.resize(PtySize::try_new(90, 30).unwrap()).unwrap();
+        let _ = session.interrupt_handle().interrupt();
+        let timeout = Duration::from_secs(5);
+        let status = rx.recv_timeout(timeout).unwrap().unwrap();
+        assert!(!status.success());
+        worker.join().unwrap();
+        let _close = session.begin_master_close();
+        drain.recv_timeout(timeout).unwrap();
+        io.join().unwrap();
+    }
+
     #[test]
     fn local_pty_supports_interactive_shell_roundtrip() {
         let _guard = CAPTURE_REAPER_TEST_LOCK
@@ -3744,6 +3774,34 @@ impl PtySession {
     #[must_use]
     pub fn interrupt_handle(&self) -> PtySessionInterrupt {
         self.interrupt.clone()
+    }
+
+    /// Split off a blocking child wait while retaining the `ConPTY` master for
+    /// resize and close. The returned owner uses the same termination and
+    /// reaping path as a normal session if dropped before the wait completes.
+    /// Cancel a running wait with [`PtySession::interrupt_handle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if child ownership was already transferred.
+    #[cfg(windows)]
+    pub fn take_exit_waiter(
+        &mut self,
+    ) -> Result<impl FnOnce() -> Result<PtyExitStatus, PtyError> + Send + 'static + use<>, PtyError>
+    {
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| PtyError::Backend("PTY child ownership was transferred".to_owned()))?;
+        let mut owner = Self {
+            child: Some(child),
+            master: None,
+            reader: None,
+            writer: None,
+            close_io: Arc::clone(&self.close_io),
+            interrupt: self.interrupt.clone(),
+        };
+        Ok(move || owner.wait())
     }
 
     /// Begin closing every PTY master-side stream owned by this session.

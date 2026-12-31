@@ -4890,6 +4890,8 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "crossterm",
+ "embed-resource",
+ "image",
  "notify",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
@@ -4995,6 +4997,7 @@ name = "rterm-native"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "cosmic-text",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "raw-window-handle",
@@ -5002,6 +5005,7 @@ dependencies = [
  "rterm-domain",
  "rterm-runtime",
  "rterm-types",
+ "tiny-skia",
  "windows-sys 0.52.0",
 ]
 

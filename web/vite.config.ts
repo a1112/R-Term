@@ -65,5 +65,13 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Cache the pinned xterm runtime separately from the desktop UI.
+        manualChunks(id) {
+          if (id.includes('/@xterm/xterm/lib/') || id === '\0rterm-webgl-addon') return 'terminal-renderer';
+        },
+      },
+    },
   },
 });

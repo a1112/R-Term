@@ -38,6 +38,29 @@ struct BackendState {
 // limits the number of panes it can create.
 const DESKTOP_MAX_SESSIONS: usize = 64;
 
+#[cfg(windows)]
+fn windows_initial_size(scale: f64) -> tauri::PhysicalSize<u32> {
+    // xterm rounds font metrics to physical cells before fitting. Rounding
+    // the entire client area instead loses a row at 125% and 150% scale.
+    let px = |dip: f64| (dip * scale).round() as u32;
+    let width = (9.375 * scale).floor() as u32; // Cascadia Mono at 16 CSS px
+    let height = (19.0 * scale).ceil() as u32;
+    tauri::PhysicalSize::new(width * 120 + px(33.), height * 30 + px(56.))
+}
+
+#[cfg(windows)]
+fn fit_initial_windows_grid(window: &WebviewWindow) {
+    if let (Ok(scale), Ok(Some(monitor))) = (window.scale_factor(), window.current_monitor()) {
+        let available = monitor.work_area().size;
+        let mut desired = windows_initial_size(scale);
+        desired.width = desired.width.min(available.width);
+        desired.height = desired.height.min(available.height);
+        if window.inner_size().ok() != Some(desired) {
+            let _ = window.set_size(desired);
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct TerminalWindow {
     label: String,
@@ -150,6 +173,8 @@ fn build_terminal_window(
             return Err(error.to_string());
         }
     };
+    #[cfg(windows)]
+    fit_initial_windows_grid(&window);
     #[cfg(not(feature = "functional-test-observer"))]
     if let Some(source) = source {
         window_geometry::cascade(&window, &source);
@@ -495,6 +520,8 @@ pub fn run() {
                 max_sessions: DESKTOP_MAX_SESSIONS,
                 allowed_origin: None,
             }))?;
+            #[cfg(windows)]
+            let server = server.with_windows_desktop();
             let bootstrap_url = server.bootstrap_url();
             let mut origin = bootstrap_url
                 .parse::<Url>()
@@ -522,6 +549,8 @@ pub fn run() {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| "main Tauri window is missing".to_owned())?;
+            #[cfg(windows)]
+            fit_initial_windows_grid(&window);
             #[cfg(not(feature = "functional-test-observer"))]
             let mut restored_windows = (Vec::new(), None);
             #[cfg(not(feature = "functional-test-observer"))]
@@ -803,6 +832,20 @@ fn web_root(_app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Erro
 mod tests {
     use super::{is_terminal_window_label, same_origin};
     use tauri::Url;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_initial_grid_matches_native_at_common_scales() {
+        for (dpi, expected) in [
+            (1., (1113, 626)),
+            (1.25, (1361, 790)),
+            (1.5, (1730, 954)),
+            (2., (2226, 1252)),
+        ] {
+            let size = super::windows_initial_size(dpi);
+            assert_eq!((size.width, size.height), expected);
+        }
+    }
 
     #[test]
     fn window_management_requires_the_backend_origin() {

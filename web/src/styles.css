@@ -116,6 +116,13 @@ html[data-tauri-window] {
   background: transparent;
 }
 
+html[data-tauri-window]:has(meta[name='rterm-style']):not([data-windows-frame]) {
+  background: #0c0c0c;
+}
+html[data-tauri-window]:has(meta[name='rterm-style']):not([data-windows-frame]) .terminal-shell {
+  visibility: hidden;
+}
+
 body {
   display: flex;
 }

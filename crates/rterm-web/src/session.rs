@@ -16,8 +16,10 @@ use crate::protocol::TerminalDimensions;
 
 pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const CONTROL_QUEUE_CAPACITY: usize = 32;
-pub const OUTPUT_QUEUE_CAPACITY: usize = 512;
-pub const READ_CHUNK_BYTES: usize = 8192;
+// Give ConPTY room for a burst without increasing the per-session payload
+// budget. Other backends commonly return short reads even for full screens.
+pub const READ_CHUNK_BYTES: usize = if cfg!(windows) { 32 * 1024 } else { 8192 };
+pub const OUTPUT_QUEUE_CAPACITY: usize = 4 * 1024 * 1024 / READ_CHUNK_BYTES;
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(750);
 pub const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -36,16 +38,49 @@ pub enum SessionEvent {
 enum SessionControl {
     Resize(PtySize),
     Close,
-    WriterFailed,
-    ReaderFailed,
+    #[cfg(windows)]
+    ChildExited,
+}
+
+struct SessionSignals {
+    input: mpsc::SyncSender<Vec<u8>>,
+    control: mpsc::SyncSender<SessionControl>,
+    closing: AtomicBool,
+}
+
+impl SessionSignals {
+    fn new() -> (
+        Arc<Self>,
+        mpsc::Receiver<Vec<u8>>,
+        mpsc::Receiver<SessionControl>,
+    ) {
+        let (input, input_rx) = bounded_input_queue();
+        let (control, control_rx) = bounded_control_queue();
+        let shared = Arc::new(Self {
+            input,
+            control,
+            closing: AtomicBool::new(false),
+        });
+        (shared, input_rx, control_rx)
+    }
+
+    fn stop_writer(&self) {
+        if !self.closing.swap(true, Ordering::AcqRel) {
+            // Wake a blocking recv. A full queue already guarantees a wakeup,
+            // and the consumer checks closing before writing any queued bytes.
+            let _ = self.input.try_send(Vec::new());
+        }
+    }
+
+    fn request_close(&self) {
+        self.stop_writer();
+        let _ = self.control.try_send(SessionControl::Close);
+    }
 }
 
 pub struct WebPtySession {
-    input_tx: mpsc::SyncSender<Vec<u8>>,
-    control_tx: mpsc::SyncSender<SessionControl>,
+    signals: Arc<SessionSignals>,
     events: async_mpsc::Receiver<SessionEvent>,
-    writer_stop: Arc<AtomicBool>,
-    close_requested: Arc<AtomicBool>,
 }
 
 impl WebPtySession {
@@ -76,44 +111,25 @@ impl WebPtySession {
             }
         };
 
-        let (input_tx, input_rx) = bounded_input_queue();
-        let (control_tx, control_rx) = bounded_control_queue();
+        let (signals, input_rx, control_rx) = SessionSignals::new();
         let (events_tx, events) = async_mpsc::channel(OUTPUT_QUEUE_CAPACITY);
         let (reader_done_tx, reader_done_rx) = mpsc::sync_channel(1);
-        let writer_stop = Arc::new(AtomicBool::new(false));
-        let close_requested = Arc::new(AtomicBool::new(false));
-
+        // Install the drop guard before any worker can start blocking. It
+        // also wakes existing workers if starting a later one unwinds.
+        let session = Self {
+            signals: Arc::clone(&signals),
+            events,
+        };
         spawn_reader(
             reader,
             events_tx.clone(),
-            control_tx.clone(),
             reader_done_tx,
-            Arc::clone(&close_requested),
+            Arc::clone(&signals),
         );
-        spawn_writer(
-            writer,
-            input_rx,
-            events_tx.clone(),
-            control_tx.clone(),
-            Arc::clone(&writer_stop),
-            Arc::clone(&close_requested),
-        );
-        spawn_supervisor(
-            pty,
-            control_rx,
-            events_tx,
-            reader_done_rx,
-            Arc::clone(&writer_stop),
-            Arc::clone(&close_requested),
-        );
+        spawn_writer(writer, input_rx, events_tx.clone(), Arc::clone(&signals));
+        spawn_supervisor(pty, control_rx, events_tx, reader_done_rx, signals);
 
-        Ok(Self {
-            input_tx,
-            control_tx,
-            events,
-            writer_stop,
-            close_requested,
-        })
+        Ok(session)
     }
 
     /// Enqueues terminal input without waiting for a slow writer.
@@ -123,7 +139,10 @@ impl WebPtySession {
     /// Returns `Full` when the bounded input queue is saturated or `Closed`
     /// after the session has begun shutting down.
     pub fn try_send_input(&self, bytes: Vec<u8>) -> Result<(), InputSendError> {
-        try_enqueue_input(&self.input_tx, bytes)
+        if self.signals.closing.load(Ordering::Acquire) {
+            return Err(InputSendError::Closed);
+        }
+        try_enqueue_input(&self.signals.input, bytes)
     }
 
     /// Enqueues a validated terminal resize without blocking the WebSocket task.
@@ -132,13 +151,14 @@ impl WebPtySession {
     ///
     /// Returns `Invalid`, `Full`, or `Closed` when the resize cannot be queued.
     pub fn try_resize(&self, dimensions: TerminalDimensions) -> Result<(), ResizeSendError> {
-        try_enqueue_resize(&self.control_tx, dimensions)
+        if self.signals.closing.load(Ordering::Acquire) {
+            return Err(ResizeSendError::Closed);
+        }
+        try_enqueue_resize(&self.signals.control, dimensions)
     }
 
     pub fn request_close(&self) {
-        self.close_requested.store(true, Ordering::Release);
-        self.writer_stop.store(true, Ordering::Release);
-        let _ = self.control_tx.try_send(SessionControl::Close);
+        self.signals.request_close();
     }
 
     pub fn events(&mut self) -> &mut async_mpsc::Receiver<SessionEvent> {
@@ -203,14 +223,13 @@ pub enum ResizeSendError {
 fn spawn_reader(
     mut reader: Box<dyn Read + Send>,
     events: async_mpsc::Sender<SessionEvent>,
-    control: mpsc::SyncSender<SessionControl>,
     done: mpsc::SyncSender<()>,
-    close_requested: Arc<AtomicBool>,
+    signals: Arc<SessionSignals>,
 ) {
     thread::Builder::new()
         .name("rterm-web-pty-reader".to_owned())
         .spawn(move || {
-            let mut buffer = [0_u8; READ_CHUNK_BYTES];
+            let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
@@ -224,13 +243,12 @@ fn spawn_reader(
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => {
-                        close_requested.store(true, Ordering::Release);
+                        signals.request_close();
                         let _ = events.blocking_send(SessionEvent::Error {
                             code: "PTY_READ_FAILED",
                             message: "terminal output could not be read",
                             fatal: true,
                         });
-                        let _ = control.try_send(SessionControl::ReaderFailed);
                         break;
                     }
                 }
@@ -244,38 +262,124 @@ fn spawn_writer(
     mut writer: Box<dyn Write + Send>,
     input: mpsc::Receiver<Vec<u8>>,
     events: async_mpsc::Sender<SessionEvent>,
-    control: mpsc::SyncSender<SessionControl>,
-    stop: Arc<AtomicBool>,
-    close_requested: Arc<AtomicBool>,
+    signals: Arc<SessionSignals>,
 ) {
     thread::Builder::new()
         .name("rterm-web-pty-writer".to_owned())
         .spawn(move || {
-            loop {
-                if stop.load(Ordering::Acquire) {
+            while let Ok(bytes) = input.recv() {
+                if signals.closing.load(Ordering::Acquire) {
                     break;
                 }
-                match input.recv_timeout(Duration::from_millis(50)) {
-                    Ok(bytes) => {
-                        if let Err(error) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
-                            close_requested.store(true, Ordering::Release);
-                            stop.store(true, Ordering::Release);
-                            let _ = events.blocking_send(SessionEvent::Error {
-                                code: "PTY_WRITE_FAILED",
-                                message: "terminal input could not be written",
-                                fatal: true,
-                            });
-                            let _ = control.try_send(SessionControl::WriterFailed);
-                            let _ = error;
-                            break;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if writer
+                    .write_all(&bytes)
+                    .and_then(|()| writer.flush())
+                    .is_err()
+                {
+                    signals.request_close();
+                    let _ = events.blocking_send(SessionEvent::Error {
+                        code: "PTY_WRITE_FAILED",
+                        message: "terminal input could not be written",
+                        fatal: true,
+                    });
+                    break;
                 }
             }
         })
         .expect("PTY writer worker must spawn");
+}
+
+fn resize(pty: &mut PtySession, size: PtySize, events: &async_mpsc::Sender<SessionEvent>) {
+    if pty.resize(size).is_err() {
+        let _ = events.blocking_send(SessionEvent::Error {
+            code: "PTY_RESIZE_FAILED",
+            message: "terminal size could not be changed",
+            fatal: false,
+        });
+    }
+}
+
+fn status_failed(events: &async_mpsc::Sender<SessionEvent>) {
+    let _ = events.blocking_send(SessionEvent::Error {
+        code: "PTY_STATUS_FAILED",
+        message: "terminal process status could not be read",
+        fatal: true,
+    });
+}
+
+#[cfg(windows)]
+fn supervise(
+    pty: &mut PtySession,
+    control: &mpsc::Receiver<SessionControl>,
+    events: &async_mpsc::Sender<SessionEvent>,
+    signals: &SessionSignals,
+) -> Option<PtyExitStatus> {
+    // Wake the supervisor even on a failed wait or an unwinding worker.
+    // A full queue already guarantees another control turn.
+    struct WakeOnExit(mpsc::SyncSender<SessionControl>);
+    impl Drop for WakeOnExit {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(SessionControl::ChildExited);
+        }
+    }
+
+    // A silent ConPTY child can exit without closing its output pipe. Wait
+    // on the child handle independently so resize and close stay responsive.
+    let wait = pty.take_exit_waiter().ok()?;
+    let (exit_tx, exit_rx) = mpsc::sync_channel(1);
+    let wake = WakeOnExit(signals.control.clone());
+    let worker = thread::Builder::new()
+        .name("rterm-web-pty-exit".to_owned())
+        .spawn(move || {
+            let _ = exit_tx.send(wait());
+            drop(wake);
+        })
+        .ok()?;
+
+    let status = loop {
+        match exit_rx.try_recv() {
+            Ok(result) => break result,
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if signals.closing.load(Ordering::Acquire) {
+            let _ = pty.interrupt_handle().interrupt();
+            break exit_rx.recv_timeout(SHUTDOWN_TIMEOUT).ok()?;
+        }
+        match control.recv() {
+            Ok(SessionControl::Resize(size)) => resize(pty, size, events),
+            Ok(SessionControl::ChildExited) => break exit_rx.recv().ok()?,
+            Ok(SessionControl::Close) | Err(_) => signals.stop_writer(),
+        }
+    };
+    let _ = worker.join();
+    status.inspect_err(|_| status_failed(events)).ok()
+}
+
+#[cfg(not(windows))]
+fn supervise(
+    pty: &mut PtySession,
+    control: &mpsc::Receiver<SessionControl>,
+    events: &async_mpsc::Sender<SessionEvent>,
+    signals: &SessionSignals,
+) -> Option<PtyExitStatus> {
+    while !signals.closing.load(Ordering::Acquire) {
+        match pty.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => {
+                status_failed(events);
+                break;
+            }
+        }
+        match control.recv_timeout(Duration::from_millis(10)) {
+            Ok(SessionControl::Resize(size)) => resize(pty, size, events),
+            Ok(SessionControl::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    signals.stop_writer();
+    pty.terminate(SHUTDOWN_TIMEOUT).ok()
 }
 
 fn spawn_supervisor(
@@ -283,56 +387,14 @@ fn spawn_supervisor(
     control: mpsc::Receiver<SessionControl>,
     events: async_mpsc::Sender<SessionEvent>,
     reader_done: mpsc::Receiver<()>,
-    writer_stop: Arc<AtomicBool>,
-    close_requested: Arc<AtomicBool>,
+    signals: Arc<SessionSignals>,
 ) {
     thread::Builder::new()
         .name("rterm-web-pty-supervisor".to_owned())
         .spawn(move || {
-            let exit_status = loop {
-                if close_requested.load(Ordering::Acquire) {
-                    writer_stop.store(true, Ordering::Release);
-                    break pty.terminate(SHUTDOWN_TIMEOUT).ok();
-                }
-                match pty.try_wait() {
-                    Ok(Some(status)) => {
-                        break Some(status);
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let _ = events.blocking_send(SessionEvent::Error {
-                            code: "PTY_STATUS_FAILED",
-                            message: "terminal process status could not be read",
-                            fatal: true,
-                        });
-                        break pty.terminate(SHUTDOWN_TIMEOUT).ok();
-                    }
-                }
+            let exit_status = supervise(&mut pty, &control, &events, &signals);
 
-                match control.recv_timeout(Duration::from_millis(10)) {
-                    Ok(SessionControl::Resize(size)) => {
-                        if pty.resize(size).is_err() {
-                            let _ = events.blocking_send(SessionEvent::Error {
-                                code: "PTY_RESIZE_FAILED",
-                                message: "terminal size could not be changed",
-                                fatal: false,
-                            });
-                        }
-                    }
-                    Ok(
-                        SessionControl::Close
-                        | SessionControl::WriterFailed
-                        | SessionControl::ReaderFailed,
-                    )
-                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        writer_stop.store(true, Ordering::Release);
-                        break pty.terminate(SHUTDOWN_TIMEOUT).ok();
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
-            };
-
-            writer_stop.store(true, Ordering::Release);
+            signals.stop_writer();
             let _master_close = pty.begin_master_close();
             if reader_done.recv_timeout(READER_DRAIN_TIMEOUT).is_err() {
                 let _ = events.blocking_send(SessionEvent::Error {
@@ -365,6 +427,55 @@ mod tests {
         try_enqueue_resize,
     };
     use crate::protocol::TerminalDimensions;
+
+    #[test]
+    fn closing_wakes_a_blocked_writer_and_drops_queued_input() {
+        use std::sync::{Arc, mpsc};
+
+        struct Writer(mpsc::SyncSender<bool>);
+        impl std::io::Write for Writer {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.try_send(true);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Writer {
+            fn drop(&mut self) {
+                let _ = self.0.try_send(false);
+            }
+        }
+
+        for full in [false, true] {
+            let (shared, input, _control) = super::SessionSignals::new();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (events, _events_rx) = tokio::sync::mpsc::channel(1);
+            if full {
+                for _ in 0..INPUT_QUEUE_CAPACITY {
+                    shared.input.try_send(vec![1]).unwrap();
+                }
+                shared.stop_writer();
+            }
+            super::spawn_writer(Box::new(Writer(tx)), input, events, Arc::clone(&shared));
+            shared.stop_writer();
+            assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        }
+    }
+
+    #[test]
+    fn closing_rejects_new_input_and_resize_even_before_the_workers_exit() {
+        let (signals, _input, _control) = super::SessionSignals::new();
+        let (_events, events) = tokio::sync::mpsc::channel(1);
+        let session = WebPtySession { signals, events };
+        session.request_close();
+        assert_eq!(session.try_send_input(vec![1]), Err(InputSendError::Closed));
+        assert_eq!(
+            session.try_resize(TerminalDimensions { cols: 80, rows: 24 }),
+            Err(ResizeSendError::Closed)
+        );
+    }
 
     #[test]
     fn local_echo_session_round_trips_output() {

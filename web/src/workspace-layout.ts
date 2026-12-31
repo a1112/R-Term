@@ -17,7 +17,8 @@ type SavedNode = { kind: 'pane' } | {
   first: SavedNode;
   second: SavedNode;
 };
-export type SavedTabLayout = { root: SavedNode; activePane: number };
+export type WindowsProfile = 'windows-cmd' | 'windows-powershell';
+export type SavedTabLayout = { root: SavedNode; activePane: number; title?: string; profile?: WindowsProfile };
 export type WindowLayout = { tabs: SavedTabLayout[]; activeTab: number };
 
 export function captureTabLayout(root: WorkspaceNode, activePaneId: string): SavedTabLayout {

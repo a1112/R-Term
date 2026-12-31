@@ -4369,7 +4369,9 @@ impl Terminal {
         {
             return;
         }
-        if self.apply_kitty_placeholder_diacritic(ch) {
+        // Only a pending Kitty placeholder can consume a diacritic. Avoid
+        // searching the entire diacritic table for ordinary terminal text.
+        if self.pending_kitty_placeholder.is_some() && self.apply_kitty_placeholder_diacritic(ch) {
             return;
         }
         if self.extend_previous_grapheme(ch) {
@@ -4414,12 +4416,11 @@ impl Terminal {
 
         let column = self.cursor_column;
         let row = self.cursor_row;
-        for target in column..column.saturating_add(write_width) {
-            self.clear_grapheme_span_at(row, target);
-        }
+        self.clear_overlapping_spans(row, column, write_width);
         let history_row = self.scrollback.len().saturating_add(usize::from(row));
         let mut cell = self.style.clone();
-        cell.set_text(ch.to_string(), saturating_u8(width));
+        let text = SmolStr::new(ch.encode_utf8(&mut [0; 4]));
+        cell.set_text(text.clone(), saturating_u8(width));
 
         if self.set_grid_cell(row, column, cell) {
             self.clear_kitty_placeholder_cells(history_row, column, write_width);
@@ -4445,7 +4446,7 @@ impl Terminal {
 
             self.record_damage(DamageRegion::new(column, row, write_width, 1));
             self.advance_cursor(write_width);
-            self.last_printable = Some(SmolStr::new(ch.to_string()));
+            self.last_printable = Some(text);
             self.nfc_last_printable_cell = Some((row, column));
             if ch == KITTY_UNICODE_PLACEHOLDER {
                 self.pending_kitty_placeholder = Some(PendingKittyPlaceholder {
@@ -6624,8 +6625,22 @@ impl Terminal {
         cell
     }
 
+    fn clear_overlapping_spans(&mut self, row: u16, column: u16, width: u16) {
+        // A single-column cell is replaced in full by the write. Only a wide
+        // grapheme can leave a leader or continuation outside the write.
+        for target in column..column.saturating_add(width) {
+            if self
+                .grid
+                .get(row, target)
+                .is_some_and(|cell| cell.columns() != 1)
+            {
+                self.clear_grapheme_span_at(row, target);
+            }
+        }
+    }
+
     fn clear_grapheme_span_at(&mut self, row: u16, column: u16) {
-        let Some(cell) = self.grid.get(row, column).cloned() else {
+        let Some(cell) = self.grid.get(row, column) else {
             return;
         };
         let leader = match cell.content() {

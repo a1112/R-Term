@@ -8,7 +8,8 @@ param(
   [ValidateSet("windows-conpty", "unix-pty")]
   [string] $PtyBackend,
   [Parameter(Mandatory)] [string] $Version,
-  [switch] $Unsigned
+  [switch] $Unsigned,
+  [string] $DesktopBinary
 )
 
 Set-StrictMode -Version Latest
@@ -57,6 +58,9 @@ function Get-PackageRelativePath([string] $Root, [string] $Path) {
 }
 
 Copy-Item -LiteralPath $binaryPath -Destination (Join-Path $packageRootPath "rterm.exe")
+if ($DesktopBinary) {
+  Copy-Item -LiteralPath $DesktopBinary -Destination (Join-Path $packageRootPath "R-Term.exe")
+}
 Copy-Item -LiteralPath (Join-Path $repositoryRoot "packaging/rterm-console.cmd") -Destination $packageRootPath
 Copy-Item -LiteralPath (Join-Path $repositoryRoot "README.md") -Destination $packageRootPath
 Copy-Item -LiteralPath (Join-Path $repositoryRoot "LICENSE") -Destination $packageRootPath
@@ -84,6 +88,9 @@ $requiredFiles = @(
   "examples/rterm-profiles.toml",
   "licenses/fonts/MANIFEST.tsv"
 )
+if ($DesktopBinary) {
+  $requiredFiles += "R-Term.exe"
+}
 $sourceCommit = if ([string]::IsNullOrWhiteSpace($env:GITHUB_SHA)) { "local" } else { $env:GITHUB_SHA }
 $manifest = [ordered]@{
   schema_version = 1

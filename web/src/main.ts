@@ -6,10 +6,14 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import { installBenchmarkObserver } from './benchmark-observer';
 import { installCommandComposer } from './command-composer';
+import { HiddenRenderers } from './hidden-renderers';
+import { SearchRetry, TerminalSearch } from './terminal-search';
+import type { installWindowsFrame } from './windows-frame';
 import {
   captureTabLayout,
   restoreTabLayout,
   type SavedTabLayout,
+  type WindowsProfile,
   type SplitDirection,
   type SplitNode,
   type WindowLayout,
@@ -41,6 +45,9 @@ type Settings = {
 type Workspace = {
   id: string;
   label: string;
+  title?: string;
+  profile?: WindowsProfile;
+  zoomed?: boolean;
   tab: HTMLElement;
   labelElement: HTMLElement;
   element: HTMLElement;
@@ -69,15 +76,14 @@ type TerminalPane = {
   removed: boolean;
   state: ConnectionState;
   statusText: string;
-  bufferRevision: number;
   lastSize: { cols: number; rows: number };
   resizeFrame: number | null;
   resizeObserver: ResizeObserver;
+  visible: boolean;
   webglAddon?: WebglAddon;
   rendererMode: RendererMode;
 };
 
-type SearchMatch = { paneId: string; row: number; column: number; length: number };
 type TerminalWindow = { label: string; title: string };
 type WindowShortcut = 'new' | 'next' | 'fullscreen';
 
@@ -180,10 +186,14 @@ const maximize = maximizeElement;
 const close = closeElement;
 const desktopWindow = isTauri() ? getCurrentWindow() : undefined;
 const macOS = /Macintosh|Mac OS X/.test(navigator.userAgent);
+const windowsDesktop = Boolean(desktopWindow && /\bWindows\b/.test(navigator.userAgent));
+let windowsFrame: ReturnType<typeof installWindowsFrame> | undefined;
+const closedWindowsTabs: SavedTabLayout[] = [];
+let matchCase = windowsDesktop;
 const compactSessionRail = window.matchMedia('(max-width: 600px)');
 
 function updateSessionRailOrientation(): void {
-  tabs.setAttribute('aria-orientation', compactSessionRail.matches ? 'horizontal' : 'vertical');
+  tabs.setAttribute('aria-orientation', windowsDesktop || compactSessionRail.matches ? 'horizontal' : 'vertical');
 }
 
 compactSessionRail.addEventListener('change', updateSessionRailOrientation);
@@ -193,7 +203,7 @@ const MAX_SESSIONS = 8;
 const SOCKET_INPUT_HIGH_WATER_BYTES = 1_048_576;
 const SETTINGS_STORAGE_KEY = 'rterm.web.settings.v2';
 const DEFAULT_SETTINGS: Settings = {
-  fontSize: 14,
+  fontSize: windowsDesktop ? 16 : 14,
   theme: 'dark',
   renderer: 'auto',
   scrollback: 10_000,
@@ -202,6 +212,12 @@ const validScrollback = new Set([1000, 5000, 10_000, 20_000]);
 const workspaces = new Map<string, Workspace>();
 const panes = new Map<string, TerminalPane>();
 const settings = loadSettings();
+const hiddenRenderers = windowsDesktop ? new HiddenRenderers<TerminalPane>(disableRenderer) : undefined;
+if (hiddenRenderers) {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) hiddenRenderers.clear();
+  });
+}
 let activeWorkspaceId: string | null = null;
 let activePaneId: string | null = null;
 let workspaceSequence = 0;
@@ -209,11 +225,17 @@ let paneSequence = 0;
 let splitSequence = 0;
 let functionalPublishFrame: number | null = null;
 let noticeTimer: number | null = null;
-let searchMatches: SearchMatch[] = [];
+let searchMatches: TerminalSearch | undefined;
+let searchOverlay: HTMLCanvasElement | undefined;
+let searchDrawFrame: number | undefined;
 let searchIndex = -1;
 let searchPaneId: string | null = null;
-let searchRevision = -1;
 let searchQuery: string | null = null;
+const searchRetry = new SearchRetry(() => {
+  if (!searchPopover.hidden && searchPaneId === activePaneId && searchQuery === searchInput.value) {
+    updateSearchMatches();
+  }
+});
 let windowListRequest = 0;
 
 function loadSettings(): Settings {
@@ -299,6 +321,7 @@ async function refreshWindowState(): Promise<void> {
     desktopWindow.isFullscreen(),
   ]);
   document.documentElement.toggleAttribute('data-window-expanded', maximized || full);
+  document.documentElement.toggleAttribute('data-window-fullscreen', full);
   const label = full ? 'Exit full screen' : maximized ? 'Restore window' : 'Maximize window';
   maximize.setAttribute('aria-label', label);
   maximize.title = label;
@@ -376,7 +399,11 @@ function setupTauriWindowControls(): void {
   desktopControls.hidden = false;
   minimize.addEventListener('click', () => runWindowAction(appWindow.minimize(), 'Unable to minimize window'));
   maximize.addEventListener('click', () => runWindowAction(toggleWindowMaximize(), 'Unable to resize window'));
-  close.addEventListener('click', () => runWindowAction(appWindow.close(), 'Unable to close window'));
+  close.addEventListener('click', () => {
+    const exit = () => runWindowAction(appWindow.close(), 'Unable to close window');
+    if (windowsFrame && panes.size > 1) windowsFrame.confirmClose('Close Window', exit);
+    else exit();
+  });
   newWindow.addEventListener('click', () => {
     closeHeaderPopovers();
     activePane()?.terminal.focus();
@@ -397,6 +424,7 @@ function setupTauriWindowControls(): void {
 }
 
 function terminalTheme(theme: ThemeName): Record<string, string> {
+  if (windowsFrame && theme === 'dark') return windowsFrame.theme;
   if (theme === 'light') {
     return {
       background: '#fff9f3',
@@ -479,13 +507,16 @@ function applyDocumentTheme(): void {
 function createTerminal(): Terminal {
   return new Terminal({
     allowTransparency: false,
-    cursorBlink: true,
-    cursorStyle: 'block',
-    fontFamily: '"SF Mono", SFMono-Regular, Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", monospace',
+    cursorBlink: !windowsDesktop,
+    cursorStyle: windowsDesktop ? 'bar' : 'block',
+    cursorInactiveStyle: windowsDesktop ? 'none' : 'outline',
+    cursorWidth: windowsDesktop ? 3 : 1,
+    fontFamily: windowsDesktop ? '"Cascadia Mono", Consolas, monospace' :
+      '"SF Mono", SFMono-Regular, Menlo, Monaco, "Cascadia Mono", Consolas, "Liberation Mono", monospace',
     fontSize: settings.fontSize,
     fontWeight: 400,
     fontWeightBold: 600,
-    lineHeight: 1.22,
+    lineHeight: windowsDesktop ? 1 : 1.22,
     scrollback: settings.scrollback,
     theme: terminalTheme(settings.theme),
   });
@@ -499,6 +530,13 @@ function activePane(): TerminalPane | undefined {
   return activePaneId ? panes.get(activePaneId) : undefined;
 }
 
+function saveTab(workspace: Workspace): SavedTabLayout {
+  const layout = captureTabLayout(workspace.root, workspace.activePaneId);
+  if (workspace.profile) layout.profile = workspace.profile;
+  if (workspace.title) layout.title = workspace.title;
+  return layout;
+}
+
 function saveDesktopLayout(): void {
   if (!desktopWindow || workspaces.size === 0) {
     return;
@@ -506,7 +544,7 @@ function saveDesktopLayout(): void {
   const ordered = [...workspaces.values()];
   const layout: WindowLayout = {
     activeTab: Math.max(0, ordered.findIndex((workspace) => workspace.id === activeWorkspaceId)),
-    tabs: ordered.map(({ root, activePaneId }) => captureTabLayout(root, activePaneId)),
+    tabs: ordered.map(saveTab),
   };
   void invoke('save_terminal_layout', { layout }).catch(() => {});
 }
@@ -544,14 +582,18 @@ function paneMetadata(pane: TerminalPane): string {
   return values.join(' · ');
 }
 
+function setText(element: HTMLElement, text: string): void {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 function updatePaneHeader(pane: TerminalPane): void {
-  pane.element.dataset.active = String(pane.id === activePaneId);
-  pane.element.dataset.state = pane.state;
-  pane.titleElement.textContent = pane.title || pane.label;
-  pane.metaElement.textContent = paneMetadata(pane);
-  pane.metaElement.hidden = paneMetadata(pane).length === 0;
+  if (pane.element.dataset.state !== pane.state) pane.element.dataset.state = pane.state;
+  setText(pane.titleElement, pane.title || pane.label);
+  const metadata = paneMetadata(pane);
+  setText(pane.metaElement, metadata);
+  if (pane.metaElement.hidden !== !metadata) pane.metaElement.hidden = !metadata;
   const workspace = workspaces.get(pane.workspaceId);
-  if (workspace) {
+  if (workspace?.activePaneId === pane.id) {
     updateWorkspaceTabLabel(workspace);
   }
   if (pane.id === activePaneId) {
@@ -564,14 +606,28 @@ function updateWorkspaceTabLabel(workspace: Workspace): void {
     .map((paneId) => panes.get(paneId))
     .find((candidate): candidate is TerminalPane => Boolean(candidate));
   const hasCustomTitle = Boolean(pane?.title && pane.title !== pane.label);
-  const label = hasCustomTitle ? pane?.title ?? workspace.label : workspace.label;
-  workspace.labelElement.textContent = label;
-  workspace.tab.dataset.state = pane?.state ?? 'connecting';
-  workspace.tab.setAttribute('aria-label', pane?.shell ? `${label} · ${shellName(pane.shell)}` : label);
+  let label = hasCustomTitle ? pane?.title ?? workspace.label : workspace.label;
+  if (windowsDesktop) {
+    const shell = shellName(pane?.shell ?? '');
+    const icon = /^(pwsh|powershell)(\.exe)?$/i.test(shell) || (!shell && workspace.profile === 'windows-powershell');
+    const kind = icon ? 'powershell' : 'console';
+    if (workspace.tab.dataset.shell !== kind) workspace.tab.dataset.shell = kind;
+    if (!hasCustomTitle) label = icon ? 'PowerShell' : shell || label;
+    if (/^[a-z]:\\[^:]*$/i.test(label)) label = shellName(label) || label;
+    label = workspace.title || label;
+    const title = [label, pane ? paneMetadata(pane) : ''].filter(Boolean).join('\n');
+    if (workspace.tab.title !== title) workspace.tab.title = title;
+  }
+  setText(workspace.labelElement, label);
+  const state = pane?.state ?? 'connecting';
+  if (workspace.tab.dataset.state !== state) workspace.tab.dataset.state = state;
+  const accessible = pane?.shell ? `${label} · ${shellName(pane.shell)}` : label;
+  if (workspace.tab.getAttribute('aria-label') !== accessible) workspace.tab.setAttribute('aria-label', accessible);
 }
 
 function updateWorkspaceTab(workspace: Workspace): void {
   const active = workspace.id === activeWorkspaceId;
+  if (workspace.tab.dataset.active === String(active)) return;
   workspace.tab.dataset.active = String(active);
   workspace.tab.setAttribute('aria-selected', String(active));
   workspace.tab.setAttribute('tabindex', active ? '0' : '-1');
@@ -581,14 +637,12 @@ function updateSessionChrome(pane: TerminalPane | undefined): void {
   if (!pane || pane.removed || pane.id !== activePaneId) {
     return;
   }
-  status.dataset.state = pane.state;
-  status.textContent = pane.statusText;
-  activeSessionTitle.textContent = workspaces.get(pane.workspaceId)?.labelElement.textContent || pane.title || pane.label;
+  if (status.dataset.state !== pane.state) status.dataset.state = pane.state;
+  setText(status, pane.statusText);
+  setText(activeSessionTitle, workspaces.get(pane.workspaceId)?.labelElement.textContent || pane.title || pane.label);
   const metadata = paneMetadata(pane);
-  if (activeSessionShell.textContent !== metadata) {
-    activeSessionShell.textContent = metadata;
-  }
-  activeSessionShell.title = metadata;
+  setText(activeSessionShell, metadata);
+  if (activeSessionShell.title !== metadata) activeSessionShell.title = metadata;
   const accessibleMetadata = [
     pane.shell ? `Shell: ${shellName(pane.shell)}` : '',
     pane.cwd ? `Working directory: ${pane.cwd}` : '',
@@ -596,16 +650,11 @@ function updateSessionChrome(pane: TerminalPane | undefined): void {
   if (activeSessionShell.getAttribute('aria-label') !== accessibleMetadata) {
     activeSessionShell.setAttribute('aria-label', accessibleMetadata);
   }
-  activeSessionShell.hidden = !metadata;
-  terminalSize.textContent = `${pane.terminal.cols} × ${pane.terminal.rows}`;
-  rendererMode.textContent = pane.rendererMode;
-  restart.hidden = pane.state !== 'exited' && pane.state !== 'failed';
-}
-
-function updateAllHeaders(): void {
-  for (const pane of panes.values()) {
-    updatePaneHeader(pane);
-  }
+  if (activeSessionShell.hidden !== !metadata) activeSessionShell.hidden = !metadata;
+  setText(terminalSize, `${pane.terminal.cols} × ${pane.terminal.rows}`);
+  setText(rendererMode, pane.rendererMode);
+  const hideRestart = pane.state !== 'exited' && pane.state !== 'failed';
+  if (restart.hidden !== hideRestart) restart.hidden = hideRestart;
 }
 
 function setPaneStatus(pane: TerminalPane, state: ConnectionState, text: string): void {
@@ -635,7 +684,8 @@ function noteActiveOutput(): void {
 
 function isPaneVisible(pane: TerminalPane): boolean {
   const workspace = workspaces.get(pane.workspaceId);
-  return Boolean(workspace && workspace.id === activeWorkspaceId && !workspace.element.hidden && pane.element.isConnected);
+  return Boolean(workspace && workspace.id === activeWorkspaceId && !workspace.element.hidden && pane.element.isConnected
+    && (!workspace.zoomed || pane.id === workspace.activePaneId));
 }
 
 function enableRenderer(pane: TerminalPane): void {
@@ -646,12 +696,10 @@ function enableRenderer(pane: TerminalPane): void {
   try {
     webglAddon = new WebglAddon();
     webglAddon.onContextLoss(() => {
-      webglAddon?.dispose();
-      if (!pane.removed) {
-        pane.webglAddon = undefined;
-        pane.rendererMode = 'CPU';
-        updatePaneHeader(pane);
-      }
+      if (pane.removed || pane.webglAddon !== webglAddon) return;
+      hiddenRenderers?.forget(pane);
+      disableRenderer(pane);
+      updateSessionChrome(pane);
     });
     pane.terminal.loadAddon(webglAddon);
     pane.webglAddon = webglAddon;
@@ -666,32 +714,43 @@ function enableRenderer(pane: TerminalPane): void {
 }
 
 function disableRenderer(pane: TerminalPane): void {
-  if (!pane.webglAddon) {
-    pane.rendererMode = 'CPU';
-    return;
-  }
-  pane.webglAddon.dispose();
+  const addon = pane.webglAddon;
   pane.webglAddon = undefined;
   pane.rendererMode = 'CPU';
+  addon?.dispose();
 }
 
 function updateVisiblePanes(): void {
+  // Reclaim all returning renderers before budgeting those being hidden.
+  // In particular, unzooming may bring two panes back at once.
+  if (settings.renderer === 'cpu') hiddenRenderers?.clear();
+  const hiding: TerminalPane[] = [];
   for (const pane of panes.values()) {
     const visible = isPaneVisible(pane);
     if (visible) {
-      pane.resizeObserver.observe(pane.mount);
+      if (!pane.visible) {
+        hiddenRenderers?.forget(pane);
+        pane.resizeObserver.observe(pane.mount);
+      }
       if (settings.renderer === 'cpu') {
         disableRenderer(pane);
       } else {
         enableRenderer(pane);
       }
       scheduleFit(pane);
-    } else {
+    } else if (pane.visible) {
       pane.resizeObserver.disconnect();
-      disableRenderer(pane);
+      if (pane.webglAddon) hiding.push(pane);
     }
+    pane.visible = visible;
   }
-  updateAllHeaders();
+  for (const pane of hiding) {
+    const canvas = hiddenRenderers && !document.hidden && settings.renderer !== 'cpu'
+      ? pane.mount.querySelector<HTMLCanvasElement>('.xterm-screen canvas:not(.win-search-hits)')
+      : null;
+    if (canvas && hiddenRenderers) hiddenRenderers.keep(pane, canvas.width * canvas.height);
+    else disableRenderer(pane);
+  }
 }
 
 function setActiveWorkspace(id: string, focusTerminal = true): void {
@@ -699,20 +758,32 @@ function setActiveWorkspace(id: string, focusTerminal = true): void {
   if (!next) {
     return;
   }
+  const previous = activeWorkspace();
+  const previousPane = activePane();
+  if (previous !== next || activePaneId !== next.activePaneId) windowsFrame?.closeEditor();
   activeWorkspaceId = id;
   if (!panes.has(next.activePaneId)) {
     next.activePaneId = firstPaneId(next.root);
   }
   activePaneId = next.activePaneId;
-  updateWorkspaceTabLabel(next);
-  for (const workspace of workspaces.values()) {
-    workspace.element.hidden = workspace.id !== id;
-    updateWorkspaceTab(workspace);
+  const pane = activePane();
+  if (previousPane !== pane) {
+    if (previousPane) previousPane.element.dataset.active = 'false';
+    if (pane) pane.element.dataset.active = 'true';
+    updateWorkspaceTabLabel(next);
   }
-  updateVisiblePanes();
-  updateSessionChrome(activePane());
+  if (previous !== next) {
+    if (previous) {
+      previous.element.hidden = true;
+      updateWorkspaceTab(previous);
+    }
+    next.element.hidden = false;
+    updateWorkspaceTab(next);
+  }
+  if (previous !== next || next.zoomed || !pane?.visible) updateVisiblePanes();
+  updateSessionChrome(pane);
   if (focusTerminal) {
-    activePane()?.terminal.focus();
+    pane?.terminal.focus();
   }
   saveDesktopLayout();
   scheduleFunctionalPublish();
@@ -727,19 +798,8 @@ function setActivePane(id: string): void {
   if (!workspace) {
     return;
   }
-  activeWorkspaceId = workspace.id;
-  activePaneId = pane.id;
   workspace.activePaneId = pane.id;
-  updateWorkspaceTabLabel(workspace);
-  for (const candidate of workspaces.values()) {
-    candidate.element.hidden = candidate.id !== workspace.id;
-    updateWorkspaceTab(candidate);
-  }
-  updateVisiblePanes();
-  updateSessionChrome(pane);
-  pane.terminal.focus();
-  saveDesktopLayout();
-  scheduleFunctionalPublish();
+  setActiveWorkspace(workspace.id);
 }
 
 function scheduleFit(pane: TerminalPane): void {
@@ -754,12 +814,21 @@ function fitAndResize(pane: TerminalPane): void {
     return;
   }
   pane.fitAddon.fit();
-  // FitAddon can reflow wrapped rows even when the resulting dimensions are
-  // unchanged. Search coordinates therefore become stale after every fit.
-  pane.bufferRevision += 1;
+  if (windowsDesktop && pane.id === activePaneId) {
+    const screen = pane.mount.querySelector<HTMLElement>('.xterm-screen');
+    if (screen) {
+      const cell = (extent: number, count: number) => Math.round(extent * devicePixelRatio / count) / devicePixelRatio;
+      const width = cell(screen.offsetWidth, pane.terminal.cols);
+      const height = cell(screen.offsetHeight, pane.terminal.rows);
+      if (width && height) {
+        const style = workspaceRoot.style;
+        if (style.getPropertyValue('--cell-width') !== width + 'px') style.setProperty('--cell-width', width + 'px');
+        if (style.getPropertyValue('--cell-height') !== height + 'px') style.setProperty('--cell-height', height + 'px');
+      }
+    }
+  }
   const nextSize = { cols: pane.terminal.cols, rows: pane.terminal.rows };
   if (nextSize.cols === pane.lastSize.cols && nextSize.rows === pane.lastSize.rows) {
-    updateSessionChrome(pane);
     return;
   }
   pane.lastSize = nextSize;
@@ -825,7 +894,7 @@ function connectPane(pane: TerminalPane, reset: boolean): void {
   if (reset) {
     pane.terminal.clear();
     pane.terminal.reset();
-    pane.bufferRevision += 1;
+    invalidateSearch(pane);
   }
   setPaneStatus(pane, 'connecting', 'Connecting');
   pane.fitAddon.fit();
@@ -844,7 +913,7 @@ function connectPane(pane: TerminalPane, reset: boolean): void {
       protocol: PROTOCOL_VERSION,
       cols: pane.terminal.cols,
       rows: pane.terminal.rows,
-      profile: 'local-default',
+      profile: workspaces.get(pane.workspaceId)?.profile ?? 'local-default',
     });
   });
   nextSocket.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
@@ -866,7 +935,6 @@ function connectPane(pane: TerminalPane, reset: boolean): void {
       pane.lastSize = { cols: message.cols, rows: message.rows };
       pane.shell = message.shell;
       pane.cwd = message.cwd;
-      updatePaneHeader(pane);
       setPaneStatus(pane, 'open', 'Connected');
       scheduleFit(pane);
       if (pane.id === activePaneId &&
@@ -910,6 +978,8 @@ function connectPane(pane: TerminalPane, reset: boolean): void {
 }
 
 function disposePane(pane: TerminalPane): void {
+  invalidateSearch(pane);
+  if (pane.id === searchPaneId) searchRetry.cancel();
   pane.removed = true;
   pane.sessionOpen = false;
   pane.closeRequested = true;
@@ -924,8 +994,9 @@ function disposePane(pane: TerminalPane): void {
     cancelAnimationFrame(pane.resizeFrame);
     pane.resizeFrame = null;
   }
-  pane.webglAddon?.dispose();
-  pane.fitAddon.dispose();
+  hiddenRenderers?.forget(pane);
+  // xterm disposes the core before its addons. Unloading WebGL separately
+  // would create a replacement DOM renderer just to discard it.
   pane.terminal.dispose();
   pane.element.remove();
   panes.delete(pane.id);
@@ -1000,9 +1071,11 @@ function renderNode(node: WorkspaceNode): HTMLElement {
 }
 
 function renderWorkspace(workspace: Workspace): void {
+  workspace.zoomed = false;
+  workspace.element.removeAttribute('data-zoomed');
   workspace.element.dataset.paneCount = String(workspace.paneIds.size);
   workspace.content.replaceChildren(renderNode(workspace.root));
-  updateVisiblePanes();
+  if (workspace.id === activeWorkspaceId) updateVisiblePanes();
 }
 
 function beginDividerDrag(event: PointerEvent, node: SplitNode, split: HTMLElement, first: HTMLElement): void {
@@ -1046,6 +1119,7 @@ function createPane(workspace: Workspace): TerminalPane {
   element.className = 'terminal-pane';
   element.id = id;
   element.dataset.paneId = id;
+  element.dataset.active = 'false';
   element.dataset.workspaceId = workspace.id;
   element.setAttribute('role', 'tabpanel');
   const header = document.createElement('header');
@@ -1078,6 +1152,7 @@ function createPane(workspace: Workspace): TerminalPane {
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
   terminal.open(mount);
+  windowsFrame?.trackSelection(terminal);
   const pane: TerminalPane = {
     id,
     workspaceId: workspace.id,
@@ -1095,16 +1170,33 @@ function createPane(workspace: Workspace): TerminalPane {
     removed: false,
     state: 'connecting',
     statusText: 'Connecting',
-    bufferRevision: 0,
     lastSize: { cols: 0, rows: 0 },
     resizeFrame: null,
     resizeObserver: new ResizeObserver(() => scheduleFit(pane)),
+    visible: false,
     rendererMode: 'CPU',
   };
   panes.set(id, pane);
   workspace.paneIds.add(id);
 
   terminal.attachCustomKeyEventHandler((event) => {
+    // Keep ordinary Ctrl+C available to ConPTY when there is no selection.
+    // With a selection, let the WebView dispatch its normal copy event.
+    if (windowsDesktop && event.ctrlKey && !event.altKey && !event.metaKey) {
+      const key = event.key.toLowerCase();
+      if (key === 'c' && terminal.hasSelection()) {
+        if (event.shiftKey && event.type === 'keydown') {
+          event.preventDefault();
+          copySelection();
+        }
+        return false;
+      }
+      if (key === 'v' && event.shiftKey && event.type === 'keydown') {
+        event.preventDefault();
+        pasteClipboard();
+        return false;
+      }
+    }
     const pasteShortcut =
       event.type === 'keydown' &&
       event.key.toLowerCase() === 'v' &&
@@ -1115,6 +1207,7 @@ function createPane(workspace: Workspace): TerminalPane {
   terminal.onData((data) => sendTerminalInput(pane, encodeTerminalInput(data)));
   terminal.onBinary((data) => sendTerminalInput(pane, encodeBinaryInput(data)));
   terminal.onResize(({ cols, rows }) => {
+    invalidateSearch(pane);
     if (pane.sessionOpen && (cols !== pane.lastSize.cols || rows !== pane.lastSize.rows)) {
       pane.lastSize = { cols, rows };
       sendControl(pane, { type: 'resize', cols, rows });
@@ -1123,25 +1216,66 @@ function createPane(workspace: Workspace): TerminalPane {
     scheduleFunctionalPublish();
   });
   terminal.onWriteParsed(() => {
-    pane.bufferRevision += 1;
+    invalidateSearch(pane);
     scheduleFunctionalPublish();
   });
+  if (windowsDesktop) {
+    terminal.onScroll(() => {
+      // xterm can emit several scrolls while parsing one write. Wait for
+      // onWriteParsed to invalidate the old coordinates before doing layout.
+      if (!searchMatches || pane.id !== searchPaneId || searchDrawFrame !== undefined) return;
+      searchDrawFrame = requestAnimationFrame(() => {
+        searchDrawFrame = undefined;
+        if (pane.id === searchPaneId && !searchPopover.hidden) drawSearchResults(pane);
+      });
+    });
+  }
   terminal.onTitleChange((title) => {
     const nextTitle = title.trim();
-    if (nextTitle) {
+    if (nextTitle && nextTitle !== pane.title) {
       pane.title = nextTitle;
       updatePaneHeader(pane);
     }
   });
   terminal.parser.registerOscHandler(7, (data) => {
     const cwd = parseOsc7Cwd(data);
-    if (cwd) {
+    if (cwd && cwd !== pane.cwd) {
       pane.cwd = cwd;
       updatePaneHeader(pane);
     }
     return false;
   });
-  element.addEventListener('pointerdown', () => setActivePane(pane.id));
+  element.addEventListener('pointerdown', () => {
+    if (windowsDesktop && pane.id === activePaneId) pane.terminal.focus();
+    else setActivePane(pane.id);
+  });
+  function copySelection() {
+    const text = terminal.getSelection();
+    runWindowAction(navigator.clipboard.writeText(text).then(() => {
+      if (!pane.removed && terminal.getSelection() === text) terminal.clearSelection();
+    }), 'Clipboard unavailable. Use Ctrl+C to copy.');
+  }
+  function pasteClipboard() {
+    runWindowAction(navigator.clipboard.readText().then((text) => {
+      if (!pane.removed && pane === activePane() && terminal.textarea === document.activeElement) {
+        terminal.paste(text);
+      }
+    }), 'Clipboard unavailable. Use Ctrl+V to paste.');
+  }
+  if (windowsDesktop) {
+    mount.addEventListener('copy', (event) => {
+      if (event.defaultPrevented && event.clipboardData && terminal.hasSelection()) {
+        terminal.clearSelection();
+      }
+    });
+    mount.addEventListener('contextmenu', (event) => {
+      if (terminal.modes.mouseTrackingMode !== 'none' || event.shiftKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (terminal.hasSelection()) copySelection();
+      else pasteClipboard();
+    }, true);
+  }
   closeButton.addEventListener('click', (event) => {
     event.stopPropagation();
     closePane(pane);
@@ -1151,7 +1285,7 @@ function createPane(workspace: Workspace): TerminalPane {
   return pane;
 }
 
-function createWorkspace(saved?: SavedTabLayout): Workspace | undefined {
+function createWorkspace(saved?: SavedTabLayout, profile?: WindowsProfile): Workspace | undefined {
   if (panes.size >= MAX_SESSIONS) {
     showNotice('Maximum of 8 terminal panes reached');
     return undefined;
@@ -1191,6 +1325,8 @@ function createWorkspace(saved?: SavedTabLayout): Workspace | undefined {
   const workspace: Workspace = {
     id,
     label,
+    title: windowsDesktop ? saved?.title : undefined,
+    profile: windowsDesktop ? profile ?? saved?.profile : undefined,
     tab,
     labelElement,
     element,
@@ -1210,6 +1346,7 @@ function createWorkspace(saved?: SavedTabLayout): Workspace | undefined {
     workspace.activePaneId = pane.id;
   }
   updateWorkspaceTabLabel(workspace);
+  updateWorkspaceTab(workspace);
   tab.addEventListener('click', (event) => {
     if ((event.target as HTMLElement).closest('.session-tab-close')) {
       return;
@@ -1227,8 +1364,9 @@ function createWorkspace(saved?: SavedTabLayout): Workspace | undefined {
     }
     const ordered = [...workspaces.values()];
     const index = ordered.indexOf(workspace);
-    const nextKey = compactSessionRail.matches ? 'ArrowRight' : 'ArrowDown';
-    const previousKey = compactSessionRail.matches ? 'ArrowLeft' : 'ArrowUp';
+    const horizontal = tabs.getAttribute('aria-orientation') === 'horizontal';
+    const nextKey = horizontal ? 'ArrowRight' : 'ArrowDown';
+    const previousKey = horizontal ? 'ArrowLeft' : 'ArrowUp';
     let target: Workspace | undefined;
     if (event.key === 'Home') {
       target = ordered[0];
@@ -1247,7 +1385,7 @@ function createWorkspace(saved?: SavedTabLayout): Workspace | undefined {
   });
   closeButton.addEventListener('click', (event) => {
     event.stopPropagation();
-    removeWorkspace(workspace);
+    requestCloseTab(workspace);
   });
   renderWorkspace(workspace);
   return workspace;
@@ -1357,12 +1495,24 @@ function closePane(pane: TerminalPane): void {
   updateNewSessionState();
 }
 
+function requestCloseTab(workspace: Workspace): void {
+  if (windowsFrame && workspace.paneIds.size > 1 && workspaces.size > 1) {
+    windowsFrame.confirmClose('Close Tab', () => removeWorkspace(workspace));
+  } else {
+    removeWorkspace(workspace);
+  }
+}
+
 function removeWorkspace(workspace: Workspace): void {
   const wasActive = workspace.id === activeWorkspaceId;
   const remaining = [...workspaces.values()].filter((candidate) => candidate.id !== workspace.id);
   if (remaining.length === 0 && desktopWindow) {
     close.click();
     return;
+  }
+  if (windowsDesktop) {
+    closedWindowsTabs.unshift(saveTab(workspace));
+    closedWindowsTabs.length = Math.min(8, closedWindowsTabs.length);
   }
   for (const paneId of [...workspace.paneIds]) {
     const pane = panes.get(paneId);
@@ -1386,23 +1536,20 @@ function removeWorkspace(workspace: Workspace): void {
   updateNewSessionState();
 }
 
-function applySettingsToPane(pane: TerminalPane): void {
-  const previousScrollback = pane.terminal.options.scrollback;
-  pane.terminal.options.fontSize = settings.fontSize;
-  pane.terminal.options.scrollback = settings.scrollback;
-  pane.terminal.options.theme = terminalTheme(settings.theme);
-  if (previousScrollback !== settings.scrollback) {
-    pane.bufferRevision += 1;
-  }
-  if (pane.terminal.rows > 0) {
-    pane.terminal.refresh(0, pane.terminal.rows - 1);
-  }
-}
-
 function applySettings(persist = true): void {
-  applyDocumentTheme();
+  const themeChanged = document.documentElement.dataset.theme !== settings.theme;
+  if (themeChanged) applyDocumentTheme();
+  // Changing the theme object clears xterm's render caches even when every
+  // colour is identical. Let xterm refresh only the options that changed.
+  if (themeChanged || activePane()?.terminal.options.fontSize !== settings.fontSize) hiddenRenderers?.clear();
   for (const pane of panes.values()) {
-    applySettingsToPane(pane);
+    const { options } = pane.terminal;
+    if (options.fontSize !== settings.fontSize) options.fontSize = settings.fontSize;
+    if (options.scrollback !== settings.scrollback) {
+      options.scrollback = settings.scrollback;
+      invalidateSearch(pane);
+    }
+    if (themeChanged) options.theme = terminalTheme(settings.theme);
   }
   updateVisiblePanes();
   updateSessionChrome(activePane());
@@ -1430,11 +1577,20 @@ function toggleHeaderPopover(button: HTMLButtonElement, popover: HTMLElement): v
     } else if (popover === settingsPopover && desktopWindow) {
       windowList.replaceChildren();
       runWindowAction(refreshWindowList(), 'Unable to load open windows');
+      if (windowsDesktop) settingsFontSize.focus();
     }
   }
 }
 
 function closeHeaderPopovers(): void {
+  if (searchPopover.hidden && settingsPopover.hidden) return;
+  if (!searchPopover.hidden) {
+    searchRetry.cancel();
+    if (windowsDesktop) panes.get(searchPaneId ?? '')?.terminal.clearSelection();
+    clearSearchOverlay();
+    searchMatches = undefined;
+    searchQuery = null;
+  }
   for (const [button, popover] of [
     [searchToggle, searchPopover],
     [settingsToggle, settingsPopover],
@@ -1444,98 +1600,115 @@ function closeHeaderPopovers(): void {
   }
 }
 
-function searchLines(pane: TerminalPane, query: string): SearchMatch[] {
-  const normalized = query.toLocaleLowerCase();
-  const matches: SearchMatch[] = [];
-  const buffer = pane.terminal.buffer.active;
-  for (let row = 0; row < buffer.length; row += 1) {
-    const line = buffer.getLine(row);
-    if (!line) {
-      continue;
-    }
-    // `translateToString` is UTF-16 text while Terminal.select expects cell
-    // columns. Build a lower-cased search string and map every code unit back
-    // to the cell that produced it, preserving CJK, emoji, and combining text.
-    let normalizedLine = '';
-    const cellColumns: number[] = [];
-    for (let cellColumn = 0; cellColumn < line.length; cellColumn += 1) {
-      const cell = line.getCell(cellColumn);
-      if (!cell) {
-        continue;
-      }
-      const chars = cell.getChars();
-      const cellText = chars.length > 0 ? chars : cell.getWidth() === 0 ? '' : ' ';
-      const normalizedCellText = cellText.toLocaleLowerCase();
-      normalizedLine += normalizedCellText;
-      for (let offset = 0; offset < normalizedCellText.length; offset += 1) {
-        cellColumns.push(cellColumn);
-      }
-    }
-    let start = 0;
-    while (start < normalizedLine.length) {
-      const column = normalizedLine.indexOf(normalized, start);
-      if (column < 0) {
-        break;
-      }
-      const startColumn = cellColumns[column];
-      const lastColumn = cellColumns[column + normalized.length - 1] ?? startColumn;
-      const lastCell = line.getCell(lastColumn);
-      const length = Math.max(
-        1,
-        lastColumn - startColumn + Math.max(1, lastCell?.getWidth() ?? 1),
-      );
-      matches.push({ paneId: pane.id, row, column: startColumn, length });
-      start = column + Math.max(1, normalized.length);
-    }
+function invalidateSearch(pane: TerminalPane): void {
+  // Never rescan on the parser/render path or move an existing selection.
+  if (pane.id !== searchPaneId || !searchQuery) return;
+  if (searchMatches) {
+    searchMatches = undefined;
+    clearSearchOverlay();
   }
-  return matches;
+  if (searchIndex === -1 && pane.id === activePaneId && !searchPopover.hidden) searchRetry.noteOutput();
 }
 
-function selectSearchMatch(): void {
-  const pane = activePane();
-  const match = searchMatches[searchIndex];
-  if (!pane || !match || match.paneId !== pane.id) {
-    pane?.terminal.clearSelection();
-    searchCount.textContent = searchMatches.length === 0 ? 'No matches' : `${searchMatches.length} matches`;
+function cancelSearchDraw(): void {
+  if (searchDrawFrame !== undefined) cancelAnimationFrame(searchDrawFrame);
+  searchDrawFrame = undefined;
+}
+
+function clearSearchOverlay(): void {
+  cancelSearchDraw();
+  searchOverlay?.remove();
+  searchOverlay = undefined;
+  searchPopover.removeAttribute('data-below');
+}
+
+function drawSearchResults(pane: TerminalPane): void {
+  cancelSearchDraw();
+  const screen = pane.mount.querySelector<HTMLElement>('.xterm-screen');
+  if (!screen || !searchMatches?.length || !isPaneVisible(pane)) return;
+  const { cols, rows, buffer } = pane.terminal;
+  const topRow = buffer.active.viewportY;
+  const rect = screen.getBoundingClientRect();
+  searchPopover.removeAttribute('data-below');
+  const panel = searchPopover.getBoundingClientRect();
+
+  // One texel per cell, independent of DPI and scrollback size. Only visible
+  // matches are visited. The selected one stays a native, copyable selection.
+  const overlay = searchOverlay ??= document.createElement('canvas');
+  if (overlay.width !== cols) overlay.width = cols;
+  if (overlay.height !== rows) overlay.height = rows;
+  const context = overlay.getContext('2d');
+  if (!context) return;
+  context.clearRect(0, 0, cols, rows);
+  context.fillStyle = 'rgb(255 196 50 / 32%)';
+  searchMatches.visitRows(topRow, topRow + rows, (index, match) => {
+    const y = match.row - topRow;
+    if (index === searchIndex) {
+      if (rect.top + y * rect.height / rows < panel.bottom &&
+          rect.left + (match.column + match.length) * rect.width / cols > panel.left) {
+        searchPopover.dataset.below = '';
+      }
+    } else {
+      context.fillRect(match.column, y, match.length, 1);
+    }
+  });
+  if (overlay.parentNode !== screen) {
+    overlay.className = 'win-search-hits';
+    overlay.setAttribute('aria-hidden', 'true');
+    screen.append(overlay);
+  }
+}
+
+function selectSearchMatch(pane: TerminalPane): void {
+  const matches = searchMatches;
+  const match = matches?.at(searchIndex);
+  if (!matches || !match) {
+    clearSearchOverlay();
+    pane.terminal.clearSelection();
+    setText(searchCount, 'No matches');
     return;
   }
-  pane.terminal.scrollToLine(match.row);
+  const top = pane.terminal.buffer.active.viewportY;
+  if (!windowsDesktop || match.row < top || match.row >= top + pane.terminal.rows) {
+    pane.terminal.scrollToLine(match.row);
+  }
   pane.terminal.select(match.column, match.row, match.length);
-  searchCount.textContent = `${searchIndex + 1} / ${searchMatches.length}`;
+  if (windowsDesktop) drawSearchResults(pane);
+  setText(searchCount, `${searchIndex + 1} / ${matches.length}`);
 }
 
 function updateSearchMatches(direction = 1, advanceAfterRefresh = false): void {
+  searchRetry.cancel();
   const pane = activePane();
   const query = searchInput.value;
-  if (!pane || query.length === 0) {
-    searchMatches = [];
+  if (!pane || !query) {
+    searchMatches = undefined;
     searchIndex = -1;
     searchPaneId = pane?.id ?? null;
-    searchRevision = pane?.bufferRevision ?? -1;
-    searchQuery = query.length === 0 ? '' : null;
-    searchInput.dataset.query = searchQuery ?? '';
-    searchCount.textContent = 'No matches';
+    searchQuery = null;
+    searchInput.dataset.query = '';
+    setText(searchCount, windowsDesktop ? '' : 'No matches');
+    clearSearchOverlay();
     pane?.terminal.clearSelection();
     return;
   }
-  const needsRefresh =
-    searchPaneId !== pane.id ||
-    searchQuery !== query ||
-    searchRevision !== pane.bufferRevision;
-  if (needsRefresh) {
-    const previousIndex = searchPaneId === pane.id && searchQuery === query ? searchIndex : -1;
-    searchMatches = searchLines(pane, query);
+  const samePane = searchPaneId === pane.id;
+  if (!samePane || searchMatches?.matchCase !== matchCase || searchQuery !== query) {
+    const previousIndex = samePane && searchQuery === query ? searchIndex : -1;
+    if (!samePane || searchMatches?.matchCase !== matchCase) {
+      searchMatches = new TerminalSearch(pane.terminal.buffer.active, matchCase);
+    }
+    const count = searchMatches.find(query);
     searchPaneId = pane.id;
-    searchRevision = pane.bufferRevision;
     searchQuery = query;
     searchInput.dataset.query = query;
-    searchIndex = advanceAfterRefresh && previousIndex >= 0 && searchMatches.length > 0
-      ? (previousIndex + direction + searchMatches.length) % searchMatches.length
-      : direction > 0 ? 0 : Math.max(0, searchMatches.length - 1);
+    if (!count) searchIndex = -1;
+    else if (advanceAfterRefresh && previousIndex >= 0) searchIndex = (previousIndex + direction + count) % count;
+    else searchIndex = direction > 0 && !windowsDesktop ? 0 : count - 1;
   } else if (searchMatches.length > 0) {
     searchIndex = (searchIndex + direction + searchMatches.length) % searchMatches.length;
   }
-  selectSearchMatch();
+  selectSearchMatch(pane);
 }
 
 function functionalSnapshot() {
@@ -1577,11 +1750,18 @@ function scheduleFunctionalPublish(): void {
   }
   functionalPublishFrame = requestAnimationFrame(() => {
     functionalPublishFrame = null;
-    void invoke('functional_observer_publish', { snapshot: functionalSnapshot() }).catch(() => {});
+    // The native observer accepts a strict wire schema. DOM-only metadata
+    // remains available to functional browser tests through the snapshot.
+    const { schema, terminalText, cursorRow, cursorColumn, cols, rows, windowWidth, windowHeight, connectionState } = functionalSnapshot();
+    void invoke('functional_observer_publish', {
+      snapshot: { schema, terminalText, cursorRow, cursorColumn, cols, rows, windowWidth, windowHeight, connectionState },
+    }).catch(() => {});
   });
 }
 
-newSessionButton.addEventListener('click', () => {
+newSessionButton.addEventListener('click', (event) => {
+  if (windowsDesktop && event.shiftKey) { newWindow.click(); return; }
+  if (windowsDesktop && event.altKey) { splitAction('right'); return; }
   const workspace = createWorkspace();
   if (workspace) {
     startWorkspace(workspace);
@@ -1596,10 +1776,20 @@ restart.addEventListener('click', () => {
   }
 });
 
-searchToggle.addEventListener('click', () => toggleHeaderPopover(searchToggle, searchPopover));
+function openSearch(): void {
+  if (windowsDesktop && searchPopover.hidden) {
+    const selection = activePane()?.terminal.getSelection();
+    if (selection && !/[\r\n]/.test(selection)) searchInput.value = selection;
+  }
+  toggleHeaderPopover(searchToggle, searchPopover);
+  if (!searchPopover.hidden && windowsDesktop) searchInput.select();
+}
+
+searchToggle.addEventListener('click', openSearch);
 settingsToggle.addEventListener('click', () => toggleHeaderPopover(settingsToggle, settingsPopover));
 searchInput.addEventListener('input', () => updateSearchMatches(1));
 searchInput.addEventListener('keydown', (event) => {
+  if (event.isComposing) return;
   if (event.key === 'Enter') {
     event.preventDefault();
     updateSearchMatches(event.shiftKey ? -1 : 1, true);
@@ -1611,22 +1801,18 @@ searchInput.addEventListener('keydown', (event) => {
 });
 searchPrevious.addEventListener('click', () => updateSearchMatches(-1, true));
 searchNext.addEventListener('click', () => updateSearchMatches(1, true));
+function splitAction(action?: string): void {
+  const workspace = activeWorkspace();
+  const pane = activePane();
+  if (!workspace || !pane) return;
+  closeHeaderPopovers();
+  if (action === 'right') splitPane(workspace, pane.id, 'horizontal');
+  else if (action === 'down') splitPane(workspace, pane.id, 'vertical');
+  else if (action === 'three') threePaneLayout(workspace, pane.id);
+}
+
 document.querySelectorAll<HTMLButtonElement>('[data-split-action]').forEach((button) => {
-  button.addEventListener('click', () => {
-    const workspace = activeWorkspace();
-    const pane = activePane();
-    if (!workspace || !pane) {
-      return;
-    }
-    closeHeaderPopovers();
-    if (button.dataset.splitAction === 'right') {
-      splitPane(workspace, pane.id, 'horizontal');
-    } else if (button.dataset.splitAction === 'down') {
-      splitPane(workspace, pane.id, 'vertical');
-    } else if (button.dataset.splitAction === 'three') {
-      threePaneLayout(workspace, pane.id);
-    }
-  });
+  button.addEventListener('click', () => splitAction(button.dataset.splitAction));
 });
 settingsFontSize.addEventListener('change', () => {
   const value = Number(settingsFontSize.value);
@@ -1665,7 +1851,7 @@ window.addEventListener('resize', () => {
 
 window.addEventListener('pointerdown', (event) => {
   const target = event.target as HTMLElement;
-  if (!target.closest('.header-tools, .search-panel')) {
+  if (!target.closest('.header-tools, .search-panel, .settings-panel')) {
     closeHeaderPopovers();
   }
 });
@@ -1697,10 +1883,7 @@ window.addEventListener('keydown', (event) => {
   if (isSearchShortcut(event)) {
     event.preventDefault();
     closeHeaderPopovers();
-    searchPopover.hidden = false;
-    searchToggle.setAttribute('aria-expanded', 'true');
-    searchInput.focus();
-    updateSearchMatches();
+    openSearch();
     return;
   }
   if (!isAppSessionShortcut(event)) {
@@ -1737,6 +1920,114 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
+function focusWindowsPane(direction: string): boolean {
+  const workspace = activeWorkspace();
+  const current = activePane();
+  if (!workspace || !current || workspace.paneIds.size < 2 || workspace.zoomed) return false;
+  const rect = current.element.getBoundingClientRect();
+  const horizontal = direction === 'arrowleft' || direction === 'arrowright';
+  const sign = direction === 'arrowleft' || direction === 'arrowup' ? -1 : 1;
+  let distance = Infinity;
+  let target: TerminalPane | undefined;
+  for (const id of workspace.paneIds) {
+    const candidate = panes.get(id);
+    if (!candidate || candidate === current) continue;
+    const other = candidate.element.getBoundingClientRect();
+    const dx = other.left + other.width / 2 - rect.left - rect.width / 2;
+    const dy = other.top + other.height / 2 - rect.top - rect.height / 2;
+    const forward = sign * (horizontal ? dx : dy);
+    const overlap = horizontal ? rect.top < other.bottom && other.top < rect.bottom
+      : rect.left < other.right && other.left < rect.right;
+    const score = forward + Math.abs(horizontal ? dy : dx);
+    if (forward > 0 && overlap && score < distance) {
+      distance = score;
+      target = candidate;
+    }
+  }
+  if (target) setActivePane(target.id);
+  return true;
+}
+
+function savedPaneCount(node: SavedTabLayout['root']): number {
+  return node.kind === 'pane' ? 1 : savedPaneCount(node.first) + savedPaneCount(node.second);
+}
+
+function setupWindowsFrame(install: typeof installWindowsFrame) {
+  return install({
+    activeTerminal: () => activePane()?.terminal,
+    dismissPanels: closeHeaderPopovers,
+    spawn(profile) {
+      const workspace = createWorkspace(undefined, profile);
+      if (workspace) startWorkspace(workspace);
+    },
+    split: splitAction,
+    focusPane: focusWindowsPane,
+    closePane() {
+      const pane = activePane();
+      if (pane) closePane(pane);
+    },
+    zoomPane() {
+      const workspace = activeWorkspace();
+      if (!workspace || workspace.paneIds.size < 2) return;
+      workspace.zoomed = !workspace.zoomed;
+      workspace.element.toggleAttribute('data-zoomed', workspace.zoomed);
+      updateVisiblePanes();
+      activePane()?.terminal.focus();
+    },
+    tab(id, action, title) {
+      const workspace = workspaces.get(id);
+      if (action === 'duplicate' || action === 'reopen') {
+        const saved = workspace ? saveTab(workspace) : closedWindowsTabs[0];
+        if (!saved) { showNotice('No closed tabs'); return; }
+        if (panes.size + savedPaneCount(saved.root) > MAX_SESSIONS) {
+          showNotice('Maximum of 8 terminal panes reached');
+          return;
+        }
+        const restored = createWorkspace(saved);
+        if (restored) {
+          if (action === 'reopen') closedWindowsTabs.shift();
+          startWorkspace(restored);
+        }
+      } else if (workspace) {
+        if (action === 'close') requestCloseTab(workspace);
+        else if (action === 'activate') setActiveWorkspace(id);
+        else {
+          workspace.title = title || undefined;
+          updateWorkspaceTabLabel(workspace);
+          saveDesktopLayout();
+        }
+      }
+    },
+    moveTab(source, destination) {
+      const from = workspaces.get(source);
+      const to = workspaces.get(destination);
+      if (!from || !to || from === to) return;
+      const ordered = [...workspaces.values()];
+      const destinationIndex = ordered.indexOf(to);
+      ordered.splice(ordered.indexOf(from), 1);
+      ordered.splice(destinationIndex, 0, from);
+      workspaces.clear();
+      for (const workspace of ordered) workspaces.set(workspace.id, workspace);
+      tabs.replaceChildren(...ordered.map((workspace) => workspace.tab));
+      setActiveWorkspace(source);
+    },
+    changeFont(step) {
+      settings.fontSize = step ? Math.min(24, Math.max(10, settings.fontSize + step)) : DEFAULT_SETTINGS.fontSize;
+      syncSettingsForm();
+      applySettings();
+    },
+    settings: () => toggleHeaderPopover(settingsToggle, settingsPopover),
+    find: openSearch,
+    matchCase() {
+      matchCase = !matchCase;
+      searchQuery = null;
+      updateSearchMatches();
+      searchInput.focus();
+      return matchCase;
+    },
+  });
+}
+
 setupTauriWindowControls();
 applyDocumentTheme();
 syncSettingsForm();
@@ -1745,6 +2036,10 @@ installCommandComposer((command) => {
   if (!pane || !sendTerminalInput(pane, encodeTerminalInput(`${command}\r`))) {
     showNotice('Unable to run command: terminal is disconnected or busy');
     return false;
+  }
+  if (windowsFrame) {
+    windowsFrame.closeEditor();
+    pane.terminal.focus();
   }
   return true;
 });
@@ -1758,9 +2053,14 @@ if (import.meta.env.MODE === 'functional') {
 }
 
 async function initializeWorkspace(): Promise<void> {
-  const saved = desktopWindow
-    ? await invoke<WindowLayout | null>('load_terminal_layout').catch(() => null)
+  const layout = desktopWindow
+    ? invoke<WindowLayout | null>('load_terminal_layout').catch(() => null)
     : null;
+  if (windowsDesktop) {
+    const { installWindowsFrame } = await import('./windows-frame');
+    windowsFrame = setupWindowsFrame(installWindowsFrame);
+  }
+  const saved = await layout;
   if (saved?.tabs.length) {
     const restored = saved.tabs.map((tab) => createWorkspace(tab));
     const selected = restored[saved.activeTab] ?? restored[0];

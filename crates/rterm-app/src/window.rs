@@ -7814,6 +7814,10 @@ include!("window_parts/native_window_geometry.rs");
 include!("window_parts/native_window_session.rs");
 include!("window_parts/native_window_events.rs");
 include!("window_parts/desktop_workspace.rs");
+#[cfg(all(test, windows, not(feature = "rterm-legacy-0-1")))]
+#[path = "windows_frame_tests.rs"]
+mod windows_frame_tests;
+include!("window_parts/native_command_line.rs");
 include!("window_parts/native_display_refresh.rs");
 include!("window_parts/part09.rs");
 include!("window_parts/part10.rs");

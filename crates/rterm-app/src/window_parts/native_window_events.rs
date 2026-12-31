@@ -60,8 +60,22 @@ impl NativeWindowApp {
             }
             WindowEvent::Ime(winit::event::Ime::Preedit(text, _cursor)) => {
                 self.handle_ime_preedit(&text);
+                if self.prompt_input_line.is_some() || self.active_ui.search().is_some() {
+                    self.frame_needs_full_repaint = true;
+                    self.update_ime_cursor_area();
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
+                }
+            }
+            WindowEvent::Ime(winit::event::Ime::Disabled) => {
+                if self.ime_preedit.take().is_some() {
+                    if self.prompt_input_line.is_some() {
+                        self.refresh_prompt_input();
+                    } else if let Some(window) = self.window.clone() {
+                        self.frame_needs_full_repaint = true;
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -123,6 +137,12 @@ impl NativeWindowApp {
                 self.schedule_native_window_geometry_save();
             }
             WindowEvent::Resized(size) => {
+                #[cfg(windows)]
+                if self.windows_frame.enabled && !self.full_screen
+                    && let Some(window) = &self.window
+                {
+                    self.window_maximized = window.is_maximized();
+                }
                 if let Err(error) = self.handle_window_resize(size) {
                     eprintln!("resize error: {error}");
                     event_loop.exit();

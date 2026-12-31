@@ -51,6 +51,7 @@ pub struct WebServerConfig {
 
 #[derive(Clone)]
 struct WebAppState {
+    windows_desktop: bool,
     web_root: Arc<PathBuf>,
     auth: Arc<AuthState>,
     host: Arc<str>,
@@ -159,6 +160,7 @@ impl WebServer {
         Ok(Self {
             listener,
             state: WebAppState {
+                windows_desktop: false,
                 web_root: Arc::new(config.web_root),
                 auth: Arc::new(AuthState::new(
                     bootstrap_token.clone(),
@@ -170,6 +172,15 @@ impl WebServer {
             },
             bootstrap_token,
         })
+    }
+
+    /// Enable the embedded Windows desktop's shell entries and xterm styles.
+    /// Standalone web servers keep their single local-default profile.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_windows_desktop(mut self) -> Self {
+        self.state.windows_desktop = true;
+        self
     }
 
     #[must_use]
@@ -276,7 +287,7 @@ async fn root(
             "open the bootstrap URL printed by rterm-web",
         ));
     }
-    harden_bootstrap_response(serve_file(&state.web_root, Path::new("index.html")).await)
+    harden_bootstrap_response(serve_file(&state, Path::new("index.html")).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -292,7 +303,7 @@ async fn asset(
     if !http_authenticated(&headers, &state) {
         return error_response(StatusCode::UNAUTHORIZED, "web authentication required");
     }
-    serve_file(&state.web_root, Path::new("assets").join(path).as_path()).await
+    serve_file(&state, Path::new("assets").join(path).as_path()).await
 }
 
 async fn websocket(
@@ -306,10 +317,14 @@ async fn websocket(
     let Ok(permit) = state.sessions.clone().try_acquire_owned() else {
         return error_response(StatusCode::TOO_MANY_REQUESTS, "session limit reached");
     };
+    // Keep idle sessions small. Tungstenite grows both buffers on demand for
+    // large pastes and output bursts. The frame and message limits still apply.
     upgrade
+        .read_buffer_size(8 * 1024)
+        .write_buffer_size(8 * 1024)
         .max_message_size(MAX_INPUT_FRAME_BYTES)
         .max_frame_size(MAX_INPUT_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, permit))
+        .on_upgrade(move |socket| handle_socket(socket, permit, state.windows_desktop))
 }
 
 #[expect(
@@ -319,6 +334,7 @@ async fn websocket(
 async fn handle_socket(
     mut socket: axum::extract::ws::WebSocket,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    windows_profiles: bool,
 ) {
     let Ok(Some(Ok(first))) = time::timeout(OPEN_TIMEOUT, socket.next()).await else {
         return;
@@ -374,15 +390,14 @@ async fn handle_socket(
         }
     };
 
-    let dimensions = match validate_open(&open) {
-        Ok(dimensions) => dimensions,
+    let (dimensions, mut command) = match validate_open(&open, windows_profiles) {
+        Ok(validated) => validated,
         Err((code, message)) => {
             send_error_and_close(&mut socket, code, message).await;
             return;
         }
     };
     let initial_directory = std::env::current_dir().ok();
-    let mut command = PtyCommand::default_shell().with_zsh_syntax_highlighting();
     if let Some(directory) = &initial_directory {
         command = command.with_cwd(directory);
     }
@@ -553,13 +568,28 @@ async fn batch_output(
     mut bytes: Vec<u8>,
     events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
 ) -> (Vec<u8>, Option<SessionEvent>) {
-    let deadline = time::Instant::now() + OUTPUT_BATCH_DELAY;
+    // On Windows a 1 ms timeout can cost a complete scheduler tick. Drain
+    // already queued ConPTY reads, then let the socket service input again.
+    let deadline = (!cfg!(windows)).then(|| time::Instant::now() + OUTPUT_BATCH_DELAY);
     // The closing sequence may span PTY reads, so check the assembled output.
     while bytes.len() < OUTPUT_BATCH_BYTES && !bytes.ends_with(SYNCHRONIZED_OUTPUT_END) {
-        match time::timeout_at(deadline, events.recv()).await {
-            Ok(Some(SessionEvent::Output(next))) => bytes.extend_from_slice(&next),
-            Ok(Some(event)) => return (bytes, Some(event)),
-            Ok(None) | Err(_) => break,
+        let event = if let Some(deadline) = deadline {
+            time::timeout_at(deadline, events.recv())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            events.try_recv().ok()
+        };
+        match event {
+            Some(SessionEvent::Output(next)) => {
+                if next.len() > OUTPUT_BATCH_BYTES - bytes.len() {
+                    return (bytes, Some(SessionEvent::Output(next)));
+                }
+                bytes.extend_from_slice(&next);
+            }
+            Some(event) => return (bytes, Some(event)),
+            None => break,
         }
     }
     (bytes, None)
@@ -575,17 +605,31 @@ struct OpenRequest {
 
 fn validate_open(
     request: &OpenRequest,
-) -> Result<TerminalDimensions, (&'static str, &'static str)> {
+    windows_profiles: bool,
+) -> Result<(TerminalDimensions, PtyCommand), (&'static str, &'static str)> {
     if request.protocol != PROTOCOL_VERSION {
         return Err(("UNSUPPORTED_PROTOCOL", "unsupported protocol version"));
     }
-    if request.profile != "local-default" {
-        return Err(("UNKNOWN_PROFILE", "unknown terminal profile"));
-    }
-    TerminalDimensions::validate(request.cols, request.rows).map_err(|error| match error {
-        DimensionError::Columns(_) => ("INVALID_COLUMNS", "terminal columns are out of range"),
-        DimensionError::Rows(_) => ("INVALID_ROWS", "terminal rows are out of range"),
-    })
+    let command = match request.profile.as_str() {
+        "local-default" => PtyCommand::default_shell().with_zsh_syntax_highlighting(),
+        profile @ ("windows-cmd" | "windows-powershell") if cfg!(windows) && windows_profiles => {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            let program = if profile == "windows-cmd" {
+                "cmd.exe"
+            } else {
+                r"WindowsPowerShell\v1.0\powershell.exe"
+            };
+            let path = PathBuf::from(root).join("System32").join(program);
+            PtyCommand::new(path.to_string_lossy().into_owned())
+        }
+        _ => return Err(("UNKNOWN_PROFILE", "unknown terminal profile")),
+    };
+    let dimensions =
+        TerminalDimensions::validate(request.cols, request.rows).map_err(|error| match error {
+            DimensionError::Columns(_) => ("INVALID_COLUMNS", "terminal columns are out of range"),
+            DimensionError::Rows(_) => ("INVALID_ROWS", "terminal rows are out of range"),
+        })?;
+    Ok((dimensions, command))
 }
 
 async fn send_json(
@@ -671,25 +715,48 @@ fn harden_bootstrap_response(mut response: Response) -> Response {
     response
 }
 
-async fn serve_file(root: &Path, relative: &Path) -> Response {
+// xterm constructs a viewport stylesheet and per-terminal font and colour
+// rules. Authorize only styles marked by the client for this single response.
+fn desktop_document(html: &str) -> (Vec<u8>, HeaderValue) {
+    let nonce = generate_token(24);
+    let html = html.replacen(
+        "<head>",
+        &format!(r#"<head><meta name="rterm-style" nonce="{nonce}">"#),
+        1,
+    );
+    let policy = CSP.replace(
+        "style-src 'self'",
+        &format!("style-src 'self' 'nonce-{nonce}'"),
+    );
+    (
+        html.into_bytes(),
+        HeaderValue::from_str(&policy).expect("base64 nonce is a valid header"),
+    )
+}
+
+async fn serve_file(state: &WebAppState, relative: &Path) -> Response {
     if relative
         .components()
         .any(|component| !matches!(component, Component::Normal(_)))
     {
         return error_response(StatusCode::NOT_FOUND, "asset not found");
     }
-    let path = root.join(relative);
+    let path = state.web_root.join(relative);
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
             let content_type = content_type(&path);
+            let (bytes, policy) = if state.windows_desktop && relative == Path::new("index.html") {
+                desktop_document(&String::from_utf8_lossy(&bytes))
+            } else {
+                (bytes, HeaderValue::from_static(CSP))
+            };
             let mut response = Response::new(bytes.into());
             response
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            response.headers_mut().insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(CSP),
-            );
+            response
+                .headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, policy);
             apply_browser_security_headers(&mut response);
             response
         }
@@ -820,6 +887,19 @@ mod tests {
     use crate::session::SessionEvent;
 
     #[tokio::test]
+    #[cfg(windows)]
+    async fn windows_echo_flushes_without_waiting_for_another_read() {
+        let (_sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let batch = batch_output(b"k".to_vec(), &mut receiver);
+        tokio::pin!(batch);
+        let std::task::Poll::Ready((output, pending)) = futures_util::poll!(batch) else {
+            panic!("a keystroke must not wait for a timer tick");
+        };
+        assert_eq!(output, b"k");
+        assert!(pending.is_none());
+    }
+
+    #[tokio::test]
     async fn output_batch_flushes_at_each_split_synchronized_frame_end() {
         use std::task::Poll;
 
@@ -924,6 +1004,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_reads_do_not_push_a_batch_past_its_budget() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let next = vec![2; OUTPUT_BATCH_BYTES / 2];
+        sender
+            .send(SessionEvent::Output(next.clone()))
+            .await
+            .unwrap();
+        sender.send(SessionEvent::Output(vec![3])).await.unwrap();
+        let first = vec![1; OUTPUT_BATCH_BYTES / 2 + 1];
+        let (bytes, pending) = batch_output(first.clone(), &mut receiver).await;
+        assert_eq!(bytes, first);
+        assert!(matches!(pending, Some(SessionEvent::Output(value)) if value == next));
+        assert!(matches!(receiver.try_recv(), Ok(SessionEvent::Output(value)) if value == [3]));
+    }
+
+    #[tokio::test]
     async fn output_batch_stays_bounded_and_keeps_following_bytes() {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
         for byte in 1..=9 {
@@ -951,6 +1047,7 @@ mod tests {
         ));
         auth.lock_tokens().session_token = Some("test-token".to_owned());
         WebAppState {
+            windows_desktop: false,
             web_root: PathBuf::from("web/dist").into(),
             auth,
             host: "127.0.0.1:7798".into(),
@@ -1087,12 +1184,46 @@ mod tests {
             profile: "local-default".to_owned(),
         };
         assert_eq!(
-            validate_open(&request),
+            validate_open(&request, false).map(|(dimensions, _)| dimensions),
             Ok(TerminalDimensions { cols: 80, rows: 24 })
         );
         let mut request = request;
         request.profile = "arbitrary-command".to_owned();
-        assert!(validate_open(&request).is_err());
+        assert!(validate_open(&request, false).is_err());
+        assert!(validate_open(&request, true).is_err());
+        for (profile, file) in [
+            ("windows-cmd", "cmd.exe"),
+            ("windows-powershell", "powershell.exe"),
+        ] {
+            request.profile = profile.to_owned();
+            assert!(validate_open(&request, false).is_err());
+            let result = validate_open(&request, true);
+            if cfg!(windows) {
+                assert!(PathBuf::from(result.unwrap().1.program()).ends_with(file));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_styles_have_a_fresh_nonce_and_script_policy_is_unchanged() {
+        let sample = "<html><head></head><body></body></html>";
+        let (bytes, header) = super::desktop_document(sample);
+        let html = String::from_utf8(bytes).unwrap();
+        let nonce = html
+            .split("nonce=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(nonce.len() >= 32);
+        let policy = header.to_str().unwrap();
+        assert!(policy.contains(&format!("style-src 'self' 'nonce-{nonce}'")));
+        assert!(policy.contains("script-src 'self';"));
+        assert!(!policy.contains("unsafe-inline"));
+        assert_ne!(header, super::desktop_document(sample).1);
     }
 
     #[test]

@@ -14,6 +14,17 @@ pub struct WindowLayout {
 struct TabLayout {
     root: LayoutNode,
     active_pane: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<ShellProfile>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ShellProfile {
+    WindowsCmd,
+    WindowsPowershell,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -42,6 +53,13 @@ impl WindowLayout {
         }
         let mut remaining = MAX_WINDOW_PANES;
         for tab in &self.tabs {
+            if tab
+                .title
+                .as_ref()
+                .is_some_and(|title| title.len() > 512 || title.chars().any(char::is_control))
+            {
+                return false;
+            }
             let Some(panes) = tab.root.count_panes(remaining) else {
                 return false;
             };
@@ -86,6 +104,21 @@ mod tests {
         let decoded: WindowLayout = from_value(layout.clone()).unwrap();
         assert!(decoded.is_valid());
         assert_eq!(to_value(decoded).unwrap(), layout);
+    }
+
+    #[test]
+    fn desktop_tab_restores_only_supported_profiles_and_plain_titles() {
+        let mut data = json!({"activeTab": 0, "tabs": [{
+            "activePane": 0, "root": {"kind":"pane"}, "title": "本地会话", "profile": "windows-powershell"
+        }]});
+        let layout: WindowLayout = from_value(data.clone()).unwrap();
+        assert!(layout.is_valid());
+        assert_eq!(to_value(layout).unwrap(), data);
+        data["tabs"][0]["profile"] = json!("other-command");
+        assert!(from_value::<WindowLayout>(data.clone()).is_err());
+        data["tabs"][0]["profile"] = json!("windows-cmd");
+        data["tabs"][0]["title"] = json!("one\ntwo");
+        assert!(!from_value::<WindowLayout>(data).unwrap().is_valid());
     }
 
     #[test]

@@ -14,7 +14,25 @@ export function xtermInput(): Plugin {
       if (start < 0 || code.lastIndexOf(idle) !== start) {
         throw new Error('Review the xterm WriteBuffer change against the installed version');
       }
-      return code.replace(idle, 'queueMicrotask(()=>this._innerWrite())}this._pendingData');
+      // The desktop server emits a fresh style nonce per document. Apply it
+      // before attaching xterm's styles. Use CSSOM for its trusted cell rules.
+      const style = /(?:\w+\.mainDocument|this\._document)\.createElement\("style"\)/g;
+      const cell = 't.setAttribute("style",`${t.getAttribute("style")||""}${e};`)';
+      if (code.match(style)?.length !== 3 || !code.includes(cell)) {
+        throw new Error('Review the xterm styles against the installed version');
+      }
+      const nonce = 'document.querySelector(\'meta[name="rterm-style"]\')?.nonce';
+      // WebGL rounds down to device pixels. Use the same cell width for the
+      // Windows DOM fallback so changing renderer does not resize the PTY.
+      const width = 'this._charSizeService.width*e';
+      if (code.indexOf(width) < 0 || code.indexOf(width) !== code.lastIndexOf(width)) {
+        throw new Error('Review the xterm DOM cell width against the installed version');
+      }
+      return code
+        .replace(width, '(this._document.documentElement.hasAttribute("data-windows-frame")?Math.floor(' + width + '):' + width + ')')
+        .replace(idle, 'queueMicrotask(()=>this._innerWrite())}this._pendingData')
+        .replace(style, (create) => 'Object.assign(' + create + ',{nonce:' + nonce + '||""})')
+        .replace(cell, 't.style.cssText+=e+";"');
     },
   };
 }

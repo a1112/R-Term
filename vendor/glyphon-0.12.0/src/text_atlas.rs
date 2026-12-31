@@ -351,6 +351,18 @@ impl TextAtlas {
         format: TextureFormat,
         max_bytes: usize,
     ) -> Option<Self> {
+        Self::with_color_mode_and_max_bytes(device, queue, cache, format, ColorMode::Accurate, max_bytes)
+    }
+
+    /// Keep the pre-allocation budget check when selecting the target color space.
+    pub fn with_color_mode_and_max_bytes(
+        device: &Device,
+        queue: &Queue,
+        cache: &Cache,
+        format: TextureFormat,
+        mode: ColorMode,
+        max_bytes: usize,
+    ) -> Option<Self> {
         let initial_dimension =
             InnerAtlas::INITIAL_SIZE.min(device.limits().max_texture_dimension_2d) as usize;
         let initial_bytes = initial_dimension
@@ -359,7 +371,7 @@ impl TextAtlas {
         if initial_bytes > max_bytes {
             return None;
         }
-        let mut atlas = Self::new(device, queue, cache, format);
+        let mut atlas = Self::with_color_mode(device, queue, cache, format, mode);
         atlas.max_bytes = Some(max_bytes);
         Some(atlas)
     }
